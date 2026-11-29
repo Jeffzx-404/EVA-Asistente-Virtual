@@ -6,7 +6,145 @@ referencia principal la imagen del usuario «Imagen de ChatGPT 23 nov 2026,
 Brain V5.3. La interfaz tiene controles reales; no muestra una captura completa
 como sustituto de la aplicación.
 
-## Corrección actual: recuperar tamaños compactos — 27 de noviembre de 2026
+## Pulido actual de la aparición — 28 de noviembre de 2026
+
+La materialización sigue ahora la silueta del PNG, con máscara suave por zonas
+y partículas agrupadas. Véase [INTRO_CINEMATICA.md](INTRO_CINEMATICA.md) para los
+recursos, mediciones, pruebas y evidencia actuales. La interfaz final se conserva.
+
+## Aparición inicial V1 — 27 de noviembre de 2026 (historial)
+
+Al iniciar se presenta el logo iluminado, partículas azules/violetas que
+convergen, una revelación suave de abajo hacia arriba del rostro existente,
+un pulso de luz y la entrada de los paneles. Termina automáticamente en **LISTA**.
+Es una animación de la ilustración **2D transparente**, sin reconstrucción 3D,
+parpadeo, movimiento facial, audio ni sincronización labial.
+
+```powershell
+# Inicio normal: intro y calidad automática
+.\.venv-prototipos\Scripts\python.exe -B .\EVA_Hologram_Face_V1\run_demo.py
+
+# Entrada inmediata a la interfaz
+.\.venv-prototipos\Scripts\python.exe -B .\EVA_Hologram_Face_V1\run_demo.py --skip-intro
+
+# Respetar movimiento reducido: omite la intro y desactiva microanimaciones
+.\.venv-prototipos\Scripts\python.exe -B .\EVA_Hologram_Face_V1\run_demo.py --reduced-motion
+
+# Medición de la secuencia real; cerrar después para finalizar el proceso
+.\.venv-prototipos\Scripts\python.exe -B .\EVA_Hologram_Face_V1\run_demo.py --intro-quality auto --intro-report .\EVA_Hologram_Face_V1\previews\mi-intro.json
+```
+
+También se puede omitir con **Omitir intro** o **Escape**. `--intro-quality`
+acepta `auto`, `high` y `low`; `--maximized` conserva su comportamiento.
+No se guardan preferencias ni se conecta el backend. Las opciones se aplican
+antes de crear QML, por lo que `--skip-intro` no muestra un destello de la intro.
+
+### Implementación y archivos
+
+- Nuevo `qml/components/StartupSequence.qml`: cronología QML de 5600 ms,
+  máscara de alpha con `MultiEffect`, partículas de trayectorias deterministas,
+  logo reutilizado y pulso. No repinta Canvas por fotograma ni aplica blur a
+  toda la pantalla. Reutiliza el `HologramStage` real mediante una textura GPU;
+  no duplica ni deforma la imagen del rostro.
+- Nuevo `startup_metrics.py`: escucha `frameSwapped` mediante conexión Qt
+  encolada al hilo GUI, mide presentación, CPU y memoria y ajusta calidad.
+  Dos ventanas consecutivas de 750 ms por debajo de 48 FPS reducen de 120 a
+  40 partículas y la resolución de la textura temporal. No vuelve a subir
+  calidad durante esa intro para evitar oscilaciones.
+- Modificados `qml/Main.qml` y `run_demo.py`: una capa `Loader` sobre la misma
+  ventana, señales de inicio/fin y opciones del lanzador. No cambian dimensiones
+  ni posiciones de la composición compacta. Los controles permanecen preparados
+  debajo y se habilitan al finalizar. El `Loader` libera todos los objetos de
+  la intro al terminar, omitirla o cerrar.
+- Nuevos `tools/verify_startup.py` y `tools/record_startup.py`; adaptados
+  `tools/verify_ui.py`, `tools/measure_ui.py` y `tools/verify_portable.py` para
+  distinguir la intro de las pruebas anteriores de interfaz. Actualizado este
+  README. No se modificaron recursos del rostro/logo ni otros componentes visuales.
+
+La intro se pausa al minimizar y continúa al restaurar, sin recuperar tiempo
+de golpe. Los guardas de inicio/fin impiden repetirla. El movimiento reducido
+omite la secuencia; si se activa durante la intro, muestra directamente LISTA.
+La configuración de movimiento reducido de la demo no consulta preferencias
+globales de accesibilidad de Windows.
+
+### Rendimiento observado durante la animación
+
+Windows, Python 3.13/PySide6, pantalla de 60 Hz. Se miden notificaciones
+`QQuickWindow.frameSwapped`, encoladas al hilo GUI; no son timestamps de GPU.
+No se fuerzan repintados durante la medición. Antes de empezar hay dos
+fotogramas de preparación oscuros para cargar texturas y shaders; su tiempo
+se registra por separado. No se omiten etapas animadas ni se mide solo reposo.
+
+| Modo | Ventana lógica / DPI | Duración animada | FPS medios | p95 por fotograma | Memoria máxima muestreada |
+| --- | --- | --- | --- | --- | --- |
+| Automático (mantuvo alta) | 1338×753 / 125 % | 5,63 s | 59,97 | 23,28 ms | 289,50 MiB |
+| Reducido | 900×600 / 125 % | 5,64 s | 59,62 | 20,54 ms | 253,87 MiB |
+| Alta, Full HD nativo | 1920×1080 / 100 % efectivo | 5,69 s | 59,05 | 22,51 ms | 270,75 MiB |
+
+Informes: [automático](previews/validation-intro-auto-warm.json),
+[reducido](previews/validation-intro-low-900.json),
+[alta Full HD](previews/validation-intro-high-fullhd.json).
+Contando también el primer/último intervalo de la secuencia, los FPS son
+59,81 / 59,56 / 59,06 respectivamente. La preparación previa tardó
+1,70 / 1,70 / 2,03 s: **el tiempo total desde abrir la ventana es mayor que
+los 5–6 s animados**. La CPU media equivalió a 1,13 / 0,78 / 1,03 núcleos
+ocupados; no es el porcentaje total del equipo ni una medida de picos.
+Hubo fotogramas aislados de 34–54 ms: el promedio cercano a 60 FPS no garantiza
+que cada fotograma cumpla 16,7 ms. Son muestras cortas, dependientes del hardware.
+
+### Pruebas y evidencia
+
+Todas las ejecuciones finales de validación de la demo pasaron sin errores ni
+advertencias Qt: fin automático, botón Omitir, `--skip-intro` real desde CLI,
+movimiento reducido, minimización/restauración, redimensionamiento durante
+la intro y cierre durante la animación. Se probó que no se reinicia dos veces.
+La bajada automática se ejercitó además con dos muestras controladas de 35 FPS;
+eso prueba la lógica, no representa una caída medida en el equipo.
+Se conservaron los informes exploratorios `intro-auto-final`, `intro-low-probe`
+y `intro-stages` con sus fallos anteriores de preparación/comparación; los
+informes finales válidos son los enlazados en esta sección.
+
+La prueba funcional completa de UI también pasó: navegación, envío/Enter,
+exportación, scroll de conversación, configuración, estados, maximizado y cierre.
+La copia independiente cargó los recursos y QML sin caché y cerró con código 0.
+Se comparó la captura final normal con la compacta aprobada: coincidencia con
+tolerancia de **1/255 por canal**, excluyendo solo la placa que ahora dice LISTA.
+Los hashes de `face-hologram.png`, `HologramStage.qml`, `EvaMark.qml` y `main.py`
+se conservaron. No se cambió la rama ni se ejecutó Git de escritura.
+
+- [Logo](previews/intro-stages-final-01-logo.png),
+  [partículas](previews/intro-stages-final-02-particles.png),
+  [revelación](previews/intro-stages-final-03-reveal.png),
+  [pulso](previews/intro-stages-final-04-pulse.png),
+  [entrada de paneles](previews/intro-stages-final-05-panels.png),
+  [interfaz final](previews/intro-stages-final-06-final.png).
+- [Etapas y comparación](previews/validation-intro-stages-final.json),
+  [etapas en 900×600](previews/validation-intro-minimum-stages.json),
+  [etapas en Full HD](previews/validation-intro-fullhd-stages.json),
+  [ciclo de vida y calidad automática](previews/validation-intro-lifecycle.json),
+  [regresión de UI](previews/validation-intro-ui-regression.json),
+  [copia independiente](previews/portability.json).
+- [Video MP4 de revisión](previews/intro-demo.mp4): grabación real de esta
+  ventana, H.264, 1280×720, 25 FPS, 7,56 s, sin audio. Grabación y decodificación
+  verificadas con Qt Multimedia ya instalado; no se añadieron dependencias.
+  **No es una prueba de 60 FPS**: la captura/compresión añade carga. El
+  sondeo de codecs del grabador informó que AV1 no estaba disponible; el video
+  usa H.264 y se decodificó sin errores. Esos diagnósticos no aparecen en la demo.
+
+Para repetir los ensayos, ejecutar `tools/verify_startup.py --mode measure
+--quality auto --tag mi-medicion`, `--mode capture --tag mis-etapas`, o
+`tools/record_startup.py` con el mismo Python del lanzador. Las capturas se
+guardan en una ejecución separada: escribir PNG durante la secuencia reduce
+FPS y alarga la animación, por eso esos valores no se usan como rendimiento.
+Fuentes de implementación: [MultiEffect de Qt](https://doc.qt.io/qt-6/qml-qtquick-effects-multieffect.html)
+y [entrada de video de Qt](https://doc.qt.io/qt-6/qvideoframeinput.html).
+
+Se detiene el desarrollo en esta aparición para aprobación visual. El rostro
+final sigue estático; parpadeo, movimientos faciales, labios y voz real quedan
+fuera de esta fase. Las secciones históricas siguientes describen las revisiones
+anteriores y no sustituyen el comportamiento de inicio indicado aquí.
+
+## Layout compacto conservado — 27 de noviembre de 2026
 
 Se conservaron los ajustes guardados antes de la interrupción. La composición
 recupera las proporciones anteriores al rediseño responsivo: lateral 217×676,
@@ -341,8 +479,9 @@ Informes: [funcional](previews/validation-polish.json),
 [rendimiento final](previews/performance-final-2026-11-26.json),
 [portabilidad](previews/portability.json).
 
-El rostro sigue siendo una ilustración estática, sin aparición animada ni
-sincronización de voz. La demo mantiene sus respuestas y métricas simuladas.
+En esta revisión histórica el rostro era una ilustración estática, sin aparición
+animada ni sincronización de voz. La aparición actual se describe al inicio.
+La demo mantiene sus respuestas y métricas simuladas.
 No se modificaron `main.py`, backend, Tkinter, Neural Brain V5.3 ni otras
 versiones. La rama sigue siendo `interfaz-neural-orb`, sin operaciones Git de
 escritura. Queda pendiente únicamente la aprobación visual del usuario.
@@ -373,7 +512,8 @@ recurso existente. Prompt y procedencia en [assets/GENERACION.md](assets/GENERAC
 `HologramStage.qml` separa retrato, órbitas y pedestal. Expone `appearance`,
 `speechLevel`, `lipOpening`, `headYaw`, `paused` y `reducedQuality` como puntos de
 extensión. Las entradas de energía/labios aún no deforman el rostro ni controlan
-audio. No se ha implementado aparición, movimiento continuo ni sincronización.
+audio. La aparición ahora se implementa en `StartupSequence.qml`; no hay
+movimiento facial continuo ni sincronización.
 La textura y los dibujos quedan almacenados; una futura animación podrá usar
 propiedades del scene graph. Alcanzar 60 FPS con labios/rostro animados requerirá
 medir esa implementación futura, y posiblemente una malla con deformadores.

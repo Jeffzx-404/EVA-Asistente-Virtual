@@ -11,7 +11,24 @@ Window {
     width:1338;height:753;minimumWidth:900;minimumHeight:600
     visible:true;color:"#030916"
     property string activePage:"Conversación"
-    property string visualState:"HABLANDO"
+    property string visualState:"LISTA"
+    property bool skipIntro:false
+    property string introQuality:"auto"
+    property bool introLowQuality:introQuality==="low"
+    property bool introFinished:false
+    readonly property bool introRunning:startupLoader.active
+    readonly property real introProgress:startupLoader.item?startupLoader.item.progress:1
+    signal introStarted()
+    signal introCompleted(bool skipped)
+    function startIntro(){if(startupLoader.item)startupLoader.item.start()}
+    function finishIntro(skipped){
+        if(introFinished)return
+        visualState="LISTA"
+        introCompleted(skipped)
+        introFinished=true
+    }
+    onSkipIntroChanged:if(skipIntro)finishIntro(true)
+    onReducedMotionChanged:if(reducedMotion)finishIntro(true)
     property bool reducedQuality:false
     property bool reducedMotion:false
     readonly property bool motionAllowed:!reducedMotion && visibility!==Window.Minimized
@@ -22,10 +39,10 @@ Window {
     property string exportText:""
     function notify(message){toastLabel.text=message;toast.open()}
     function sendMessage(){if(conversation.addMessage(composer.text)){composer.text="";activePage="Conversación";visualState="HABLANDO"}}
-    onClosing:toast.close()
+    onClosing:{toast.close();introFinished=true}
     Item {
         id:viewport;objectName:"pageViewport";anchors.fill:parent
-        clip:true
+        clip:true;enabled:!win.introRunning
         Background{anchors.fill:parent}
         Rectangle{anchors.fill:parent;color:"transparent";radius:20;border.color:"#3c4961";border.width:1;opacity:.7}
         Item {
@@ -154,6 +171,23 @@ Window {
                 width:inputBar.height;height:width
                 symbol:"mic";iconSize:34;filled:true;hint:"Cambiar estado visual · Sin micrófono real"
                 onClicked:{win.visualState=win.visualState==="ESCUCHANDO"?"HABLANDO":"ESCUCHANDO";win.notify("Estado visual de demostración. El micrófono permanece desconectado.")}
+            }
+        }
+    }
+    Loader {
+        id:startupLoader;objectName:"startupLoader"
+        anchors.fill:parent
+        active:!win.skipIntro && !win.reducedMotion && !win.introFinished
+        sourceComponent:Component {
+            StartupSequence {
+                portraitSource:hologram
+                portraitX:stage.x+faceArea.x*stage.scale
+                portraitY:stage.y+faceArea.y*stage.scale
+                uiScale:stage.scale
+                lowQuality:win.introLowQuality
+                paused:win.visibility===Window.Minimized
+                onStarted:win.introStarted()
+                onFinished:skipped=>win.finishIntro(skipped)
             }
         }
     }

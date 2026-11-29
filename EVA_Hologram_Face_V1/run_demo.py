@@ -6,6 +6,7 @@ from PySide6.QtCore import QObject, Slot, QUrl, QTimer
 from PySide6.QtGui import QGuiApplication, QFont
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
+from startup_metrics import StartupMetrics
 
 ROOT = Path(__file__).resolve().parent
 
@@ -42,6 +43,9 @@ def main():
     parser.add_argument('--height', type=int, default=753)
     parser.add_argument('--maximized', action='store_true', help='Abrir maximizada')
     parser.add_argument('--reduced-motion', action='store_true', help='Desactivar microanimaciones de controles')
+    parser.add_argument('--skip-intro', action='store_true', help='Mostrar directamente la interfaz en LISTA')
+    parser.add_argument('--intro-quality', choices=('auto','high','low'), default='auto')
+    parser.add_argument('--intro-report', type=Path, help='Guardar métricas de los fotogramas de la intro')
     args = parser.parse_args()
     app = QGuiApplication(sys.argv[:1])
     app.setFont(QFont('Arial'))
@@ -51,11 +55,13 @@ def main():
     engine = QQmlApplicationEngine()
     files = DemoFiles(app)
     engine.rootContext().setContextProperty('demoFiles', files)
+    engine.setInitialProperties({'skipIntro':args.skip_intro,'reducedMotion':args.reduced_motion,
+                                 'introQuality':args.intro_quality})
     engine.load(QUrl.fromLocalFile(str(ROOT/'qml/Main.qml')))
     if not engine.rootObjects():
         return 1
     window = engine.rootObjects()[0]
-    window.setProperty('reducedMotion', args.reduced_motion)
+    metrics = StartupMetrics(window, args.intro_report)
     center_window(window, args.width, args.height)
     if args.maximized:
         window.showMaximized()
@@ -72,6 +78,7 @@ def main():
         timer.start(max(1000,int(args.seconds*1000)))
     app.aboutToQuit.connect(timer.stop)
     code = app.exec()
+    metrics.finish()
     del engine
     return 1 if errors else code
 
