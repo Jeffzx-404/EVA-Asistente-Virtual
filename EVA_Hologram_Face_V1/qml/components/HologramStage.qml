@@ -3,14 +3,19 @@ import QtQuick.Effects
 
 Item {
     id: hologram
-    // Contrato futuro: animar estas propiedades en el scene graph, sin repintar
-    // la interfaz. V1 no mueve el rostro ni simula sincronía de labios.
+    // Contrato futuro de postura/voz. FacialAnimation controla únicamente ojos
+    // y reflejos; V1 no mueve el rostro ni simula sincronía de labios.
     property real appearance: 1
     property real speechLevel: 0
     property real lipOpening: 0
+    property int lipViseme: 0
+    property bool lipActive: false
     property real headYaw: 0
     property bool paused: false
     property bool reducedQuality: false
+    property bool facialActive: false
+    property bool facialLowQuality: reducedQuality
+    property bool reducedMotion: false
     opacity: appearance
     Canvas {
         anchors.fill:parent
@@ -37,6 +42,20 @@ Item {
         fillMode:Image.PreserveAspectFit
         smooth:true;asynchronous:true
         transform: Rotation {origin.x:245;origin.y:280;axis.y:1;axis.z:0;angle:hologram.headYaw}
+    }
+    MouthAnimation {
+        anchors.fill:parent
+        active:hologram.lipActive && hologram.facialActive && !hologram.paused
+        opening:hologram.lipOpening
+        viseme:hologram.lipViseme
+        reducedMotion:hologram.reducedMotion
+    }
+    FacialAnimation {
+        anchors.fill:parent
+        active:hologram.facialActive
+        paused:hologram.paused
+        reducedMotion:hologram.reducedMotion
+        lowQuality:hologram.facialLowQuality
     }
     Canvas {
         x:0;y:parent.height*.88;width:parent.width;height:parent.height*.12

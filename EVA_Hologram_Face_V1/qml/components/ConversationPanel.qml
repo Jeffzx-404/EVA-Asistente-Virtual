@@ -7,6 +7,7 @@ GlassPanel {
     property string page: "Conversación"
     property int foundIndex: -1
     property bool reducedMotion:false
+    property bool realConversation:false
     readonly property bool narrow:width<420
     readonly property bool compressed:height<420
     signal reducedMotionRequested(bool value)
@@ -20,6 +21,11 @@ GlassPanel {
         messages.append({speaker:"EVA",message:"Mensaje recibido en esta demostración. La conversación real se conectará en una fase posterior.",stamp:stamp,reminder:false})
         Qt.callLater(()=>chat.positionViewAtEnd());return true
     }
+    function clearMessages(){messages.clear();foundIndex=-1}
+    function appendReal(speaker,text){
+        messages.append({speaker:speaker,message:text,stamp:Qt.formatTime(new Date(),"hh:mm"),reminder:false})
+        Qt.callLater(()=>chat.positionViewAtEnd())
+    }
     function findMessage(term) {
         foundIndex=-1
         for(let i=0;i<messages.count;i++)if(messages.get(i).message.toLowerCase().indexOf(term.toLowerCase())>=0){foundIndex=i;break}
@@ -27,15 +33,15 @@ GlassPanel {
         return foundIndex>=0
     }
     function transcript() {
-        let text="EVA · Conversación de demostración\n\n"
+        let text=panel.realConversation?"EVA · Conversación\n\n":"EVA · Conversación de demostración\n\n"
         for(let i=0;i<messages.count;i++){let m=messages.get(i);text+=m.speaker+" ["+m.stamp+"]\n"+m.message+"\n\n"}
         return text
     }
     Icon{x:panel.narrow?18:26;y:20;width:panel.narrow?24:28;height:width;name:"chat"}
     Text{x:panel.narrow?54:73;y:21;text:panel.page;color:"#f0f4ff";font.pixelSize:panel.narrow?18:22;font.weight:Font.DemiBold}
     Row {x:parent.width-101;y:15;spacing:1
-        IconButton{objectName:"exportButton";symbol:"download";hint:"Exportar conversación de demostración";iconSize:22;onClicked:panel.exportRequested(panel.transcript())}
-        IconButton{symbol:"more";hint:"Información de la demo";iconSize:23;onClicked:panel.notice("Demostración local. Los mensajes no se envían a ningún servicio.")}
+        IconButton{objectName:"exportButton";symbol:"download";hint:panel.realConversation?"Exportar conversación":"Exportar conversación de demostración";iconSize:22;onClicked:panel.exportRequested(panel.transcript())}
+        IconButton{symbol:"more";hint:"Información";iconSize:23;onClicked:panel.notice(panel.realConversation?"Backend real conectado. Las consultas generales pueden utilizar Gemini según la configuración existente.":"Demostración local. Los mensajes no se envían a ningún servicio.")}
     }
     Rectangle{x:24;y:63;width:parent.width-48;height:1;color:"#34415e";opacity:.65}
     ListModel {
@@ -66,7 +72,7 @@ GlassPanel {
         objectName:"pageDetails";x:panel.compressed?16:26;y:panel.compressed?70:90;width:parent.width-2*x;height:parent.height-y-12;visible:panel.page!=="Conversación";clip:true
         Column {objectName:"pageDetailsContent";width:parent.width;spacing:panel.compressed?6:18
             Text{visible:!panel.compressed;text:panel.page;color:"#61dfff";font.pixelSize:26}
-            Text{width:parent.width;text:"Vista de demostración · Sin conexión al backend";color:"#aabbd7";font.pixelSize:panel.compressed?14:17;wrapMode:Text.Wrap}
+            Text{width:parent.width;text:panel.realConversation?"Panel informativo de demostración. Utiliza la conversación para los comandos reales.":"Vista de demostración · Sin conexión al backend";color:"#aabbd7";font.pixelSize:panel.compressed?14:17;wrapMode:Text.Wrap}
             Repeater {
                 model:panel.page==="Servicios"?["Asistente de voz · Desconectado","Spotify · Sin conectar","Gemini · Sin conectar"]:
                       panel.page==="Recordatorios"?["Reunión del proyecto","Mañana a las 10:00 a.m.","Ejemplo visual · No se ha guardado"]:

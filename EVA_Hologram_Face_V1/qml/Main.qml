@@ -7,11 +7,21 @@ import "components"
 Window {
     id:win
     objectName:"evaFaceWindow"
-    title:"EVA · Hologram Face V1 · Demostración independiente"
+    title:integratedBackend?"EVA · Interfaz holográfica":"EVA · Hologram Face V1 · Demostración independiente"
     width:1338;height:753;minimumWidth:900;minimumHeight:600
     visible:true;color:"#030916"
     property string activePage:"Conversación"
     property string visualState:"LISTA"
+    property var lipSync:null
+    property bool demoLipSync:false
+    property var integratedBackend:null
+    Component.onCompleted:if(integratedBackend)conversation.clearMessages()
+    Connections {
+        target:win.integratedBackend
+        function onMessage(speaker,text){conversation.appendReal(speaker,text)}
+        function onChanged(){win.visualState=win.integratedBackend.state}
+        function onCloseRequested(){win.close()}
+    }
     property bool skipIntro:false
     property string introQuality:"auto"
     property bool introLowQuality:introQuality==="low"
@@ -20,10 +30,18 @@ Window {
     readonly property real introProgress:startupLoader.item?startupLoader.item.progress:1
     signal introStarted()
     signal introCompleted(bool skipped)
+    Connections {
+        target:win.lipSync
+        function onChanged(){if(win.demoLipSync)win.visualState=win.lipSync.speaking?"HABLANDO":"LISTA"}
+        function onFailed(message){if(!win.integratedBackend)win.notify(message)}
+    }
+    Shortcut { sequence:"F8";enabled:win.demoLipSync && !win.introRunning;onActivated:win.lipSync.play() }
+    Shortcut { sequence:"Escape";enabled:(win.demoLipSync || win.integratedBackend!==null) && !win.introRunning;onActivated:win.lipSync.stop() }
+    onVisibilityChanged:visibility=>{if(lipSync)lipSync.setPaused(visibility===Window.Minimized)}
     function startIntro(){if(startupLoader.item)startupLoader.item.start()}
     function finishIntro(skipped){
         if(introFinished)return
-        visualState="LISTA"
+        visualState=integratedBackend?integratedBackend.state:"LISTA"
         introCompleted(skipped)
         introFinished=true
     }
@@ -38,7 +56,10 @@ Window {
     readonly property real compositionScale:Math.min(1,viewport.width/designWidth,viewport.height/designHeight)
     property string exportText:""
     function notify(message){toastLabel.text=message;toast.open()}
-    function sendMessage(){if(conversation.addMessage(composer.text)){composer.text="";activePage="Conversación";visualState="HABLANDO"}}
+    function sendMessage(){
+        if(integratedBackend){if(integratedBackend.submitText(composer.text)){composer.text="";activePage="Conversación"}}
+        else if(conversation.addMessage(composer.text)){composer.text="";activePage="Conversación";if(!demoLipSync)visualState="HABLANDO"}
+    }
     onClosing:{toast.close();introFinished=true}
     Item {
         id:viewport;objectName:"pageViewport";anchors.fill:parent
@@ -115,6 +136,7 @@ Window {
                 anchors.left:sidebar.right;anchors.leftMargin:17;anchors.top:sidebar.top
                 width:520;height:659
                 page:win.activePage
+                realConversation:win.integratedBackend!==null
                 reducedMotion:win.reducedMotion
                 onReducedMotionRequested:value=>win.reducedMotion=value
                 onExportRequested:transcript=>{win.exportText=transcript;saveDialog.open()}
@@ -128,6 +150,12 @@ Window {
                 id:hologram;objectName:"hologramStage"
                 anchors.centerIn:parent;width:490;height:600
                 reducedQuality:win.reducedQuality
+                facialLowQuality:win.reducedQuality || win.introLowQuality
+                facialActive:!win.introRunning
+                reducedMotion:win.reducedMotion
+                lipActive:(win.demoLipSync || win.integratedBackend!==null) && win.lipSync!==null && win.lipSync.speaking
+                lipOpening:win.lipSync && !win.reducedMotion?win.lipSync.opening:0
+                lipViseme:win.lipSync && !win.reducedMotion?win.lipSync.viseme:0
                 paused:win.visibility===Window.Minimized
                 }
                 }
@@ -163,14 +191,19 @@ Window {
                     onAccepted:win.sendMessage()
                     Accessible.name:"Escribe un mensaje a EVA"
                 }
-                IconButton{id:sendButton;objectName:"sendButton";anchors.right:parent.right;anchors.rightMargin:14;anchors.verticalCenter:parent.verticalCenter;width:79;height:55;symbol:"send";iconSize:32;neon:true;filled:true;hint:"Enviar mensaje de demostración";onClicked:win.sendMessage()}
+                IconButton{id:sendButton;objectName:"sendButton";anchors.right:parent.right;anchors.rightMargin:14;anchors.verticalCenter:parent.verticalCenter;width:79;height:55;symbol:"send";iconSize:32;neon:true;filled:true;hint:win.integratedBackend?"Enviar mensaje a EVA":"Enviar mensaje de demostración";onClicked:win.sendMessage()}
             }
             IconButton {
                 id:microphone;objectName:"microphoneButton"
+                enabled:win.integratedBackend?win.integratedBackend.canListen:true
                 anchors.left:inputBar.right;anchors.leftMargin:14;anchors.bottom:inputBar.bottom
                 width:inputBar.height;height:width
-                symbol:"mic";iconSize:34;filled:true;hint:"Cambiar estado visual · Sin micrófono real"
-                onClicked:{win.visualState=win.visualState==="ESCUCHANDO"?"HABLANDO":"ESCUCHANDO";win.notify("Estado visual de demostración. El micrófono permanece desconectado.")}
+                symbol:"mic";iconSize:34;filled:true;hint:win.integratedBackend?"Hablar con EVA · Whisper local":win.demoLipSync?"Reproducir o detener saludo · F8 / Esc · Sin micrófono":"Cambiar estado visual · Sin micrófono real"
+                onClicked:{
+                    if(win.integratedBackend){win.integratedBackend.listen()}
+                    else if(win.demoLipSync){if(win.lipSync.busy)win.lipSync.stop();else win.lipSync.play()}
+                    else{win.visualState=win.visualState==="ESCUCHANDO"?"HABLANDO":"ESCUCHANDO";win.notify("Estado visual de demostración. El micrófono permanece desconectado.")}
+                }
             }
         }
     }

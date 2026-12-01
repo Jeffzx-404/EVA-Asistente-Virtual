@@ -255,13 +255,19 @@ def guardar_preferencias(cambios, solo_si_vacios=False):
         return True
 
 
-preferencias = cargar_preferencias()
+# El lanzador Qt puede inyectar una vista de solo estados. El arranque normal
+# conserva Tkinter y todos sus servicios; no importa PySide6.
+_solo_estados = bool(getattr(globals().get("_interfaz_inyectada"), "solo_estados", False))
+preferencias = {} if _solo_estados else cargar_preferencias()
 
-interfaz = InterfazEVA()
-observador_inteligencia = crear_observador()
-fallback_lectura = crear_fallback()
-fallback_recordatorios = crear_fallback_recordatorios()
-configurar_avisos(lambda mensaje: interfaz.agregar_mensaje("EVA", mensaje))
+interfaz = globals().get("_interfaz_inyectada")
+if interfaz is None:
+    interfaz = InterfazEVA()
+observador_inteligencia = None if _solo_estados else crear_observador()
+fallback_lectura = None if _solo_estados else crear_fallback()
+fallback_recordatorios = None if _solo_estados else crear_fallback_recordatorios()
+if not _solo_estados:
+    configurar_avisos(lambda mensaje: interfaz.agregar_mensaje("EVA", mensaje))
 whisper = ControlWhisper(
     informar=lambda texto: interfaz.agregar_mensaje("EVA", texto),
     actividad=lambda activa: (
@@ -270,6 +276,9 @@ whisper = ControlWhisper(
     ),
 )
 def cerrar_servicios():
+    if _solo_estados:
+        whisper.cerrar()  # El controlador se construye, pero no carga el modelo.
+        return
     # Señales no bloqueantes: no esperar a diálogos ni al almacén desde Tk.
     cerrar_recordatorios()
     cerrar_alarmas()
@@ -286,22 +295,23 @@ def cerrar_servicios():
 
 
 interfaz.configurar_cierre(cerrar_servicios)
-interfaz.ventana.after(0, whisper.iniciar)
-interfaz.configurar_gemini(
-    consultar_estado_gemini, guardar_configuracion_gemini,
-    probar_conexion_gemini, desconectar_gemini,
-)
-threading.Thread(target=recargar_gemini, daemon=True).start()
-interfaz.configurar_spotify(
-    consultar_estado, guardar_configuracion, conectar_spotify, desconectar_spotify
-)
+if not _solo_estados:
+    interfaz.ventana.after(0, whisper.iniciar)
+    interfaz.configurar_gemini(
+        consultar_estado_gemini, guardar_configuracion_gemini,
+        probar_conexion_gemini, desconectar_gemini,
+    )
+    threading.Thread(target=recargar_gemini, daemon=True).start()
+    interfaz.configurar_spotify(
+        consultar_estado, guardar_configuracion, conectar_spotify, desconectar_spotify
+    )
 
-# Spotify se comprueba sin bloquear la interfaz ni las demás funciones.
-threading.Thread(target=inicializar_spotify, daemon=True).start()
+    # Spotify se comprueba sin bloquear la interfaz ni las demás funciones.
+    threading.Thread(target=inicializar_spotify, daemon=True).start()
 
 
 # Spotify será la aplicación favorita por defecto
-if preferencias.get(
+if not _solo_estados and preferencias.get(
     "aplicacion_favorita",
     ""
 ) == "":
@@ -1944,21 +1954,23 @@ eva_activa = True
 # INICIAR RECORDATORIOS
 # ==================================================
 
-iniciar_recordatorios(
-    avisar_recordatorio
-)
+if not _solo_estados:
+    iniciar_recordatorios(
+        avisar_recordatorio
+    )
 
 # ==================================================
 # CONECTAR INTERFAZ
 # ==================================================
 
-interfaz.configurar_escucha(
-    escuchar_desde_interfaz
-)
+if not _solo_estados:
+    interfaz.configurar_escucha(
+        escuchar_desde_interfaz
+    )
 
-interfaz.configurar_comando(
-    procesar_desde_interfaz
-)
+    interfaz.configurar_comando(
+        procesar_desde_interfaz
+    )
 
 # ==================================================
 # MENSAJE INICIAL
@@ -1976,10 +1988,11 @@ def saludar_al_iniciar():
         hablar("Hola. Soy EVA y estoy lista para ayudarte.")
 
 
-interfaz.ventana.after(
-    0,
-    lambda: threading.Thread(target=saludar_al_iniciar, daemon=True).start()
-)
+if not _solo_estados:
+    interfaz.ventana.after(
+        0,
+        lambda: threading.Thread(target=saludar_al_iniciar, daemon=True).start()
+    )
 
 # ==================================================
 # INICIAR EVA

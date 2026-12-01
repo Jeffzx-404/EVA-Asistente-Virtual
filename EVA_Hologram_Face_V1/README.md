@@ -6,7 +6,30 @@ referencia principal la imagen del usuario «Imagen de ChatGPT 23 nov 2026,
 Brain V5.3. La interfaz tiene controles reales; no muestra una captura completa
 como sustituto de la aplicación.
 
-## Pulido actual de la aparición — 28 de noviembre de 2026
+## Voz real y boca animable — 30 de noviembre de 2026
+
+Modo opcional independiente, sin arrancar el backend:
+
+```powershell
+.\.venv\Scripts\python.exe -B .\EVA_Hologram_Face_V1\run_demo.py --demo-lipsync
+```
+
+Tras la intro, **F8** o el botón de micrófono reproduce el saludo real; **Esc**
+lo detiene. F8 permite repetir. El micrófono no se abre. La boca sigue el PCM
+que se reproduce, con visemas aproximados. `--reduced-motion` conserva el audio
+y desactiva la animación. Véase [LIPSYNC_V1.md](LIPSYNC_V1.md) para pruebas,
+mediciones, recursos, video con voz y limitaciones. La demo sin esa opción
+mantiene el funcionamiento visual anterior.
+
+## Animación facial V1 — 28 de noviembre de 2026
+
+Tras finalizar u omitir la intro, EVA parpadea y presenta reflejos y partículas
+muy sutiles. El PNG aprobado sigue intacto; solo se superponen dos regiones de
+párpados. `--reduced-motion` conserva el rostro estático. No hay labios ni audio.
+Véase [ANIMACION_FACIAL_V1.md](ANIMACION_FACIAL_V1.md) para capturas, pruebas,
+mediciones y límites de esta aproximación 2D.
+
+## Pulido de la aparición — 28 de noviembre de 2026
 
 La materialización sigue ahora la silueta del PNG, con máscara suave por zonas
 y partículas agrupadas. Véase [INTRO_CINEMATICA.md](INTRO_CINEMATICA.md) para los

@@ -1,4 +1,4 @@
-"""EVA Hologram Face V1: maqueta funcional independiente, sin backend ni audio."""
+"""EVA Hologram Face V1: demo independiente; voz real opcional, sin backend."""
 import argparse
 from pathlib import Path
 import sys
@@ -44,6 +44,7 @@ def main():
     parser.add_argument('--maximized', action='store_true', help='Abrir maximizada')
     parser.add_argument('--reduced-motion', action='store_true', help='Desactivar microanimaciones de controles')
     parser.add_argument('--skip-intro', action='store_true', help='Mostrar directamente la interfaz en LISTA')
+    parser.add_argument('--demo-lipsync', action='store_true', help='F8 o botón de micrófono: saludo real; Esc: detener')
     parser.add_argument('--intro-quality', choices=('auto','high','low'), default='auto')
     parser.add_argument('--intro-report', type=Path, help='Guardar métricas de los fotogramas de la intro')
     args = parser.parse_args()
@@ -54,13 +55,23 @@ def main():
     QQuickStyle.setStyle('Basic')
     engine = QQmlApplicationEngine()
     files = DemoFiles(app)
+    lip_sync = None
+    if args.demo_lipsync:
+        from lip_sync_controller import LipSyncController
+        lip_sync = LipSyncController(app)
+        app.aboutToQuit.connect(lip_sync.shutdown)
     engine.rootContext().setContextProperty('demoFiles', files)
     engine.setInitialProperties({'skipIntro':args.skip_intro,'reducedMotion':args.reduced_motion,
-                                 'introQuality':args.intro_quality})
+                                 'introQuality':args.intro_quality,'demoLipSync':args.demo_lipsync,'lipSync':lip_sync})
     engine.load(QUrl.fromLocalFile(str(ROOT/'qml/Main.qml')))
     if not engine.rootObjects():
         return 1
     window = engine.rootObjects()[0]
+    if lip_sync:
+        def show_voice_hint(*unused):
+            QTimer.singleShot(250,lambda:window.notify('Demo de voz: pulsa F8 o el botón de micrófono para escuchar el saludo. Esc detiene la voz.'))
+        if args.skip_intro or args.reduced_motion: show_voice_hint()
+        else: window.introCompleted.connect(show_voice_hint)
     metrics = StartupMetrics(window, args.intro_report)
     center_window(window, args.width, args.height)
     if args.maximized:
