@@ -89,10 +89,15 @@ def prepare(directory, text=GREETING):
     return result
 
 
-if __name__ == '__main__':
+def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output',required=True,type=Path)
     parser.add_argument('--text-file',type=Path,help='UTF-8 response supplied by the Qt adapter')
-    args=parser.parse_args()
+    args=parser.parse_args(argv)
     result=prepare(args.output,args.text_file.read_text(encoding='utf-8') if args.text_file else GREETING)
     print(json.dumps({k:v for k,v in result.items() if k!='frames'},ensure_ascii=True,indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

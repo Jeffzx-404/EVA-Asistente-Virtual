@@ -5,6 +5,10 @@
 # Entorno virtual de Python
 .venv/
 venv/
+.env
+.env.*
+/build/
+/dist/
 
 # Configuración privada de Spotify
 config.py

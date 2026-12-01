@@ -5,14 +5,10 @@ The injected interface reuses main.py's existing minimal-start hook; main.py
 is executed only in that controlled context, never imported conventionally.
 """
 import importlib.util
-from pathlib import Path
 from queue import Queue,Empty
 import threading
 import time
 from PySide6.QtCore import QObject,Property,Signal,Slot,Qt
-
-PROJECT=Path(__file__).resolve().parent.parent
-
 
 class BackendInterface:
     solo_estados=True  # Suppress Tk, greetings and automatic startup in main.py.
@@ -178,7 +174,7 @@ class BackendAdapter(QObject):
 
     def _run(self):
         try:
-            spec=importlib.util.spec_from_file_location('eva_hologram_backend',PROJECT/'main.py')
+            spec=importlib.util.find_spec('main')
             module=importlib.util.module_from_spec(spec)
             module._interfaz_inyectada=self.interface
             self.interface.module=module
