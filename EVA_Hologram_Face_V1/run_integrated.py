@@ -2,20 +2,52 @@
 import argparse
 from pathlib import Path
 import sys
-from PySide6.QtCore import QUrl,QTimer
-from PySide6.QtGui import QGuiApplication,QFont
-from PySide6.QtQml import QQmlApplicationEngine
-from PySide6.QtQuickControls2 import QQuickStyle
 
 ROOT=Path(__file__).resolve().parent
-sys.path.insert(0,str(ROOT.parent))
-from run_demo import DemoFiles,center_window
-from startup_metrics import StartupMetrics
-from lip_sync_controller import LipSyncController
-from backend_adapter import BackendAdapter
+if not getattr(sys, 'frozen', False):
+    sys.path.insert(0, str(ROOT.parent))
+
+
+def run_whisper_worker():
+    # El ejecutable sin consola puede tener tuberías de Windows aunque CPython
+    # no haya creado los flujos estándar. Solo el trabajador usa esas tuberías.
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+    import os
+    from whisper_control import _trabajador
+
+    get_handle = ctypes.WinDLL('kernel32', use_last_error=True).GetStdHandle
+    get_handle.argtypes = [wintypes.DWORD]
+    get_handle.restype = wintypes.HANDLE
+    for nombre, codigo, modo in (('stdin', -10, 'r'), ('stdout', -11, 'w')):
+        if getattr(sys, nombre) is None:
+            handle = get_handle(codigo)
+            if handle in (None, ctypes.c_void_p(-1).value):
+                return 1
+            descriptor = msvcrt.open_osfhandle(handle, os.O_BINARY)
+            setattr(sys, nombre, os.fdopen(descriptor, modo, encoding='utf-8'))
+    _trabajador()
+    return 0
 
 
 def main():
+    if getattr(sys, 'frozen', False):
+        if sys.argv[1:] == ['--whisper-worker']:
+            return run_whisper_worker()
+        if sys.argv[1:2] == ['--speech-worker']:
+            from speech_prepare import main as prepare_speech
+            return prepare_speech(sys.argv[2:])
+
+    from PySide6.QtCore import QUrl, QTimer
+    from PySide6.QtGui import QGuiApplication, QFont
+    from PySide6.QtQml import QQmlApplicationEngine
+    from PySide6.QtQuickControls2 import QQuickStyle
+    from run_demo import DemoFiles, center_window
+    from startup_metrics import StartupMetrics
+    from lip_sync_controller import LipSyncController
+    from backend_adapter import BackendAdapter
+
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--skip-intro',action='store_true')
     p.add_argument('--reduced-motion',action='store_true')

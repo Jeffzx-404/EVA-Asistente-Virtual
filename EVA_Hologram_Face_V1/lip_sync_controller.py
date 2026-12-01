@@ -67,7 +67,13 @@ class LipSyncController(QObject):
             process=self._process
             process.finished.connect(lambda code,status:self._prepared(code,status) if self._process is process else None)
             process.errorOccurred.connect(lambda error:self._fail('No se pudo ejecutar el preparador de voz') if self._process is process and error==QProcess.ProcessError.FailedToStart else None)
-            self._process.start(sys.executable,['-B',str(Path(__file__).with_name('speech_prepare.py')),'--output',self._directory.name,'--text-file',str(text_file)])
+            if getattr(sys, 'frozen', False):
+                arguments = ['--speech-worker']
+            else:
+                arguments = ['-B', str(Path(__file__).with_name('speech_prepare.py'))]
+            self._process.start(sys.executable, arguments + [
+                '--output', self._directory.name, '--text-file', str(text_file)
+            ])
             self.watchdog.start()
         return True
 
@@ -77,7 +83,7 @@ class LipSyncController(QObject):
         process=self._process; self._process=None
         process.deleteLater()
         if code or status!=QProcess.ExitStatus.NormalExit:
-            self._fail('No se pudo preparar la voz. Ejecuta esta demo con un Python que tenga pyttsx3 y SAPI5.')
+            self._fail('No se pudo preparar la voz. Comprueba que Windows tenga una voz SAPI5 disponible.')
             return
         try:
             base=Path(self._directory.name)
