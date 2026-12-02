@@ -1,4 +1,4 @@
-#define EvaVersion "5.3.1"
+#define EvaVersion "5.3.2"
 #define EvaTaskbarId "ProyectoEVA.EVA"
 
 [Setup]

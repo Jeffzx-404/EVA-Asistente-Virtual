@@ -1211,7 +1211,7 @@ def procesar_comando(comando):
     # CREAR RECORDATORIOS
     # ==================================================
 
-    elif PETICION_RECORDATORIO.match(comando_normalizado):
+    elif PETICION_RECORDATORIO.match(comando):
         diagnosticar("intencion", "crear_recordatorio")
         revision = preparar_recordatorio(comando, datetime.now())
         if revision['estado'] == 'propuesta':

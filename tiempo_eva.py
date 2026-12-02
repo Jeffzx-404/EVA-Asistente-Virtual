@@ -45,6 +45,11 @@ def convertir_numero(texto):
     return NUMEROS.get(texto)
 
 
+def normalizar_manana(texto):
+    """Corrige variantes frecuentes de la fecha sin tocar otras palabras."""
+    return re.sub(r"\b(?:ma[nñ](?:ana|anq|na)|m[nñ]ana)\b", "mañana", texto)
+
+
 def interpretar_momento_alarma(texto, ahora=None):
     """Momento local completo, sin ejecutar ni modificar los analizadores heredados.
 
@@ -63,7 +68,7 @@ def interpretar_momento_alarma(texto, ahora=None):
         r'(?:una )?alarma|alarma|despi[eé]rtame)\b\s*(.*?)(?:\s+por favor)?', comando)
     if not orden or not orden[1]:
         raise ValueError('Indica la fecha y una hora completa para la alarma.')
-    temporal = re.sub(r'\bpara (las|la)\b', r'a \1', orden[1])
+    temporal = re.sub(r'\bpara (las|la)\b', r'a \1', normalizar_manana(orden[1]))
     temporal = re.sub(r'\b([ap])\.\s*m\b\.?', r'\1m', temporal)
     # Primero respetar la fecha o duración originales. Las otras alternativas
     # sólo pueden completar una hora sola: dos fechas o texto sobrante fallan.

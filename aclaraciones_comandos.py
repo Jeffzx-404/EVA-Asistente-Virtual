@@ -10,10 +10,10 @@ import threading
 import time
 
 from comandos_voz import preparar_comando, normalizar_intencion
-from eva_inteligencia.contexto import analizar_contexto, validar_contexto
+from eva_inteligencia.contexto import INICIO_ORDEN, analizar_contexto, validar_contexto
 from ordenes_compuestas import detectar_compuesta, titulo_literal
 from eva_inteligencia.parametros import extraer_parametros, validar_accion
-from tiempo_eva import interpretar_momento_alarma
+from tiempo_eva import interpretar_momento_alarma, normalizar_manana
 
 
 VERBO_MUSICAL = r'(?:reproduce|reproducir|ponme|pon|quiero escuchar|quiero o[ií]r|escuchar)'
@@ -29,9 +29,11 @@ ELECCION_MUSICAL = re.compile(
     r'(?: (?:aqui|ahora|en spotify))*'
 )
 PETICION_RECORDATORIO = re.compile(
-    r'^(?:por favor )?(?:recuerdame|recordame|recuerda me|avisame|'
-    r'(?:crea|crear|pon|poner|programa|programar|guarda|guardar|agrega|agregar|anade|anadir) (?:un )?recordatorio|'
-    r'(?:necesito|quiero) que me (?:avises|recuerdes))\b'
+    r'^(?:(?:por favor|ahora)[\s,]+)*(?:rec(?:u[eé]rdame|[oó]rdame|uerda\s+me)|av[ií]same|'
+    r'(?:(?:crea|crear|pon|poner|programa|programar|guarda|guardar|agrega|agregar|a[nñ]ade|a[nñ]adir)\s+)?'
+    r'(?:un\s+)?recordatorio|(?:crea|crear|guarda|guardar|haz|pon)\s+(?:una\s+)?nota'
+    r'(?=.*\b(?:hoy|ma[nñ](?:ana|anq|na)|m[nñ]ana|a las?|dentro de|en \d+)\b)|'
+    r'(?:necesito|quiero) que me (?:avises|recuerdes))\b[\s,;:]*'
 )
 _FECHA_RELATIVA = r'(?<!de la )\b(?:pasado ma[nñ]ana|ma[nñ]ana|hoy)\b'
 PETICION_ALARMA = re.compile(
@@ -76,16 +78,18 @@ def es_consulta_personal(texto):
 
 
 def preparar_recordatorio(texto, ahora):
-    """Validar una solicitud y recordar su texto si sólo falta la hora."""
+    """Validar la solicitud local y conservar los datos de una petición incompleta."""
     texto = preparar_comando(texto)
-    prefijo = re.match(
-        r'^(?:por favor\s+)?(?:rec(?:u[eé]rdame|[oó]rdame|uerda\s+me)|av[ií]same|'
-        r'(?:crea|crear|pon|poner|programa|programar|guarda|guardar|agrega|agregar|a[nñ]ade|a[nñ]adir)'
-        r'\s+(?:un\s+)?recordatorio|(?:necesito|quiero) que me (?:avises|recuerdes))\b[\s,;:]*',
-        texto,
-    )
+    prefijo = PETICION_RECORDATORIO.match(texto)
+    cuerpo = ''
     if prefijo:
-        cuerpo = re.sub(r'^que diga(?: que)?\s+', '', texto[prefijo.end():])
+        cuerpo = normalizar_manana(texto[prefijo.end():])
+        cuerpo = re.sub(r'(?:\s*\{\s*\})+$', '', cuerpo).rstrip(' .,;:')
+        cuerpo = re.sub(r'^(?P<fecha>(?:(?:para\s+)?(?:hoy|mañana|pasado mañana)[\s,]+)?)'
+                       r'que diga(?: que)?(?:\s+|$)', r'\g<fecha>', cuerpo)
+        if not cuerpo.strip():
+            return {'estado': 'aclaracion', 'pregunta': '¿Qué quieres que te recuerde?',
+                    'pendiente': {'tipo': 'asunto_recordatorio'}}
         texto = 'recuérdame ' + cuerpo
     texto = re.sub(r'\b([ap])\.\s*m\b\.?', r'\1m', texto)
     resultado = extraer_parametros('crear_recordatorio', texto, ahora)
@@ -108,7 +112,7 @@ def preparar_recordatorio(texto, ahora):
 
 
 def _completar_hora_recordatorio(texto, respuesta, ahora):
-    respuesta = re.sub(r'^(?:la )?hora(?: es)?[\s,:]+', '', respuesta)
+    respuesta = re.sub(r'^(?:la )?hora(?: es)?[\s,:]+', '', normalizar_manana(respuesta))
     if re.match(r'^\d{1,2}:\d{2}\b', respuesta):
         respuesta = 'a las ' + respuesta
     if not re.match(r'^(?:(?:para )?(?:hoy|(?:pasado )?ma[nñ]ana)\s+)?(?:a las?|en|dentro de)\s+', respuesta):
@@ -230,12 +234,20 @@ class SeguimientoAclaraciones:
         if cancelacion:
             return mensaje('Aclaración cancelada. No se realizó ninguna acción pendiente.' if pendiente
                            else 'No hay una aclaración pendiente que cancelar.')
-        if pendiente and pendiente[0]['tipo'] == 'hora_recordatorio' and self._reloj() < pendiente[1]:
-            complemento = _completar_hora_recordatorio(pendiente[0]['texto'], original, ahora)
+        if pendiente and self._reloj() < pendiente[1]:
+            datos = pendiente[0]
+            complemento = None
+            if datos['tipo'] == 'hora_recordatorio':
+                complemento = _completar_hora_recordatorio(datos['texto'], original, ahora)
+            elif (datos['tipo'] == 'asunto_recordatorio' and original and '?' not in texto
+                  and not PETICION_RECORDATORIO.match(original)
+                  and not re.match(r'^(?:' + INICIO_ORDEN + r'|alarma|adios|gracias)\b', t)):
+                complemento = preparar_recordatorio('recuérdame ' + original, ahora)
             if complemento:
                 if complemento['estado'] == 'propuesta':
                     return turno, {'tipo': 'recordatorio', 'parametros': complemento['parametros']}
-                self.guardar(complemento.get('pendiente', pendiente[0]), turno, vence=pendiente[1])
+                if not self.guardar(complemento.get('pendiente', datos), turno, vence=pendiente[1]):
+                    return mensaje('Llegó otra instrucción. Repite qué quieres que te recuerde.')
                 return mensaje(complemento['pregunta'])
         if pendiente is None and spotify and self._reloj() < spotify[1]:
             ultimo = spotify[0]

@@ -130,7 +130,7 @@ Window {
                         c.globalAlpha=1;c.shadowBlur=14;c.shadowColor="#773eff";c.beginPath();c.moveTo(0,35);c.bezierCurveTo(120,50,110,110,width,70);c.stroke()}
                 }
                 Column{id:sidebarFooter;x:30;y:598;spacing:6
-                    Text{text:"EVA v5.3.1";color:"#f1f4ff";font.pixelSize:21}
+                    Text{text:"EVA v5.3.2";color:"#f1f4ff";font.pixelSize:21}
                     Text{text:"● Operativa";color:"#00ef96";font.pixelSize:19}
                 }
             }
