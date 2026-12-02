@@ -1,5 +1,8 @@
-#define EvaVersion "5.3.2"
+#define EvaVersion "5.3.3"
 #define EvaTaskbarId "ProyectoEVA.EVA"
+#ifndef EvaPackageDir
+  #define EvaPackageDir "..\dist\EVA"
+#endif
 
 [Setup]
 AppId={{E309CE4B-B939-4EAB-A008-6202CCA1CA85}
@@ -28,8 +31,8 @@ Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 Name: "desktopicon"; Description: "Crear un acceso directo en el escritorio"; Flags: unchecked
 
 [Files]
-Source: "..\dist\EVA\EVA.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\EVA\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#EvaPackageDir}\EVA.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EvaPackageDir}\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\EVA"; Filename: "{app}\EVA.exe"; WorkingDir: "{app}"; IconFilename: "{app}\_internal\assets\eva.ico"; AppUserModelID: "{#EvaTaskbarId}"

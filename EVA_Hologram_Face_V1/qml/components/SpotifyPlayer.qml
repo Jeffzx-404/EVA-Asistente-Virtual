@@ -5,8 +5,8 @@ GlassPanel {
     objectName: "spotifyPlayer"
     property var backend: null
     property bool reducedMotion: false
-    property bool shown: false
     readonly property var track: backend ? backend.spotifyPlayer : ({})
+    readonly property bool shown: !!track.titulo || !!track.tituloPendiente
     readonly property bool working: backend ? backend.spotifyPlayerBusy : false
     signal notice(string message)
 
@@ -21,16 +21,8 @@ GlassPanel {
 
     Connections {
         target: player.backend
-        function onPlayerChanged() {
-            player.shown = !!player.track.titulo
-            if (player.shown && !player.working)
-                dismiss.restart()
-            else
-                dismiss.stop()
-        }
         function onPlayerNotice(message) { player.notice(message) }
     }
-    Timer { id: dismiss; interval: 10000; onTriggered: player.shown = false }
 
     Column {
         anchors.left: parent.left
@@ -50,7 +42,7 @@ GlassPanel {
         Text {
             objectName: "spotifyTrackTitle"
             width: parent.width
-            text: player.track.titulo || ""
+            text: player.track.titulo || (player.track.tituloPendiente ? "Título sin confirmar" : "")
             textFormat: Text.PlainText
             elide: Text.ElideRight
             color: "#f4f8ff"

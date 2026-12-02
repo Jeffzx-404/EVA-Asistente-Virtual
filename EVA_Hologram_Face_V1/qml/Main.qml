@@ -130,7 +130,7 @@ Window {
                         c.globalAlpha=1;c.shadowBlur=14;c.shadowColor="#773eff";c.beginPath();c.moveTo(0,35);c.bezierCurveTo(120,50,110,110,width,70);c.stroke()}
                 }
                 Column{id:sidebarFooter;x:30;y:598;spacing:6
-                    Text{text:"EVA v5.3.2";color:"#f1f4ff";font.pixelSize:21}
+                    Text{text:"EVA v5.3.3";color:"#f1f4ff";font.pixelSize:21}
                     Text{text:"● Operativa";color:"#00ef96";font.pixelSize:19}
                 }
             }
@@ -171,7 +171,8 @@ Window {
                 id:metrics;objectName:"metrics"
                 anchors.right:parent.right;anchors.rightMargin:25;anchors.top:sidebar.top
                 width:373;height:557
-                onDetailsRequested:section=>win.notify(section+": valores simulados para reproducir la referencia. No se monitoriza el equipo.")
+                backend:win.integratedBackend
+                onDetailsRequested:details=>win.notify(details)
             }
             SpotifyPlayer {
                 anchors.right:metrics.right

@@ -15,6 +15,7 @@ import gemini_control as gemini
 import spotify_control as spotify
 from recordatorios import obtener_recordatorios_pendientes
 from spotify_config import REDIRECT_PREDETERMINADO
+from metricas_equipo import MonitorEquipo
 
 
 def agenda_snapshot():
@@ -212,6 +213,7 @@ class BackendAdapter(QObject):
     stopped=Signal()
     agendaChanged=Signal()
     agendaNotice=Signal(str)
+    metricsChanged=Signal()
     servicesChanged=Signal()
     playerChanged=Signal()
     playerNotice=Signal(str)
@@ -225,6 +227,8 @@ class BackendAdapter(QObject):
         self.worker=threading.Thread(target=self._run,name='EVA-backend-Qt',daemon=True)
         self._agenda = {}
         self._agenda_pending = False
+        self._metrics = {}
+        self.metrics_worker = threading.Thread(target=self._run_metrics, name='EVA-metrics-Qt', daemon=True)
         self._services = {}
         self._service_action = 'loading'
         self._service_messages = {}
@@ -243,6 +247,7 @@ class BackendAdapter(QObject):
     state=Property(str,lambda self:self._state,notify=changed)
     canListen=Property(bool,lambda self:self.microphone_enabled and self._ready and not self._closed and self._pending==0 and not self.voice.busy,notify=changed)
     agenda = Property('QVariantMap', lambda self: self._agenda, notify=agendaChanged)
+    systemMetrics = Property('QVariantMap', lambda self: self._metrics, notify=metricsChanged)
     services = Property('QVariantMap', lambda self: self._services, notify=servicesChanged)
     serviceAction = Property(str, lambda self: self._service_action, notify=servicesChanged)
     spotifyRedirect = Property(str, lambda self: REDIRECT_PREDETERMINADO, constant=True)
@@ -252,6 +257,16 @@ class BackendAdapter(QObject):
     def start(self):
         self.service_worker.start()
         self.worker.start()
+        self.metrics_worker.start()
+
+    def _run_metrics(self):
+        monitor = MonitorEquipo()
+        try:
+            while not self.interface.closed.is_set():
+                self.event.emit({'kind': 'metrics', 'data': monitor.leer()})
+                self.interface.closed.wait(2)
+        finally:
+            monitor.cerrar()
 
     def _run_services(self):
         notices = {}
@@ -382,6 +397,10 @@ class BackendAdapter(QObject):
             if event.get('ack'):event['ack'].set()
             return
         kind=event['kind'];job=event.get('job',0)
+        if kind=='metrics':
+            self._metrics = event['data']
+            self.metricsChanged.emit()
+            return
         if kind=='player':
             self._update_player(event['data'])
             self.playerChanged.emit()
@@ -392,7 +411,8 @@ class BackendAdapter(QObject):
             if not result['exito']:
                 self.playerNotice.emit(result['mensaje'])
             elif event['action'] == 'next' and not result.get('titulo'):
-                self._player = {}
+                if self._player:
+                    self._player = {**self._player, 'titulo': '', 'artista': '', 'tituloPendiente': True}
                 self.playerNotice.emit('Spotify aceptó saltar la canción. Todavía no confirmó el título.')
             else:
                 self._update_player(result)
@@ -471,5 +491,6 @@ class BackendAdapter(QObject):
         if self.worker.is_alive():self.worker.join(timeout)
         if self.closer is not None:self.closer.join(timeout)
         if self.service_worker.is_alive():self.service_worker.join(timeout)
-        return (not self.worker.is_alive() and not self.service_worker.is_alive()
+        if self.metrics_worker.is_alive():self.metrics_worker.join(timeout)
+        return (not self.worker.is_alive() and not self.service_worker.is_alive() and not self.metrics_worker.is_alive()
                 and (self.closer is None or not self.closer.is_alive()))
