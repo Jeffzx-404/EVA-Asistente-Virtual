@@ -40,7 +40,7 @@ def main():
             return prepare_speech(sys.argv[2:])
 
     from PySide6.QtCore import QUrl, QTimer
-    from PySide6.QtGui import QGuiApplication, QFont
+    from PySide6.QtGui import QGuiApplication, QFont, QIcon
     from PySide6.QtQml import QQmlApplicationEngine
     from PySide6.QtQuickControls2 import QQuickStyle
     from run_demo import DemoFiles, center_window
@@ -55,7 +55,14 @@ def main():
     p.add_argument('--no-microphone',action='store_true',help='Texto y voz de salida; no abrir captura')
     p.add_argument('--no-reminder-service',action='store_true',help='No iniciar avisos automáticos; los comandos siguen disponibles')
     args=p.parse_args()
+    if sys.platform == 'win32' and getattr(sys, 'frozen', False):
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            ctypes.c_wchar_p('ProyectoEVA.EVA')
+        )
     app=QGuiApplication(sys.argv[:1]);app.setFont(QFont('Arial'));QQuickStyle.setStyle('Basic')
+    app.setApplicationName('EVA')
+    app.setWindowIcon(QIcon(str(ROOT / 'assets' / 'eva.ico')))
     voice=LipSyncController(app)
     backend=BackendAdapter(voice,app,start_services=not args.no_reminder_service,microphone=not args.no_microphone)
     engine=QQmlApplicationEngine();files=DemoFiles(app)
