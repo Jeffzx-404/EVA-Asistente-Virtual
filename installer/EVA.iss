@@ -1,4 +1,5 @@
-#define EvaVersion "5.3"
+#define EvaVersion "5.3.1"
+#define EvaTaskbarId "ProyectoEVA.EVA"
 
 [Setup]
 AppId={{E309CE4B-B939-4EAB-A008-6202CCA1CA85}
@@ -16,6 +17,7 @@ UninstallDisplayIcon={app}\EVA.exe
 OutputDir=..\dist
 OutputBaseFilename=EVA-Instalador-Windows-x64
 WizardStyle=modern
+SetupIconFile=..\EVA_Hologram_Face_V1\assets\eva.ico
 Compression=lzma2/fast
 SolidCompression=yes
 
@@ -30,8 +32,8 @@ Source: "..\dist\EVA\EVA.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\EVA\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\EVA"; Filename: "{app}\EVA.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\EVA"; Filename: "{app}\EVA.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\EVA"; Filename: "{app}\EVA.exe"; WorkingDir: "{app}"; IconFilename: "{app}\_internal\assets\eva.ico"; AppUserModelID: "{#EvaTaskbarId}"
+Name: "{autodesktop}\EVA"; Filename: "{app}\EVA.exe"; WorkingDir: "{app}"; IconFilename: "{app}\_internal\assets\eva.ico"; AppUserModelID: "{#EvaTaskbarId}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\EVA.exe"; Description: "Abrir EVA"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent

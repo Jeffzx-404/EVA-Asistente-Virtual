@@ -40,5 +40,6 @@ a = Analysis(
     ],
 )
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name='EVA', console=False, upx=False)
+exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name='EVA', console=False, upx=False,
+          icon=str(gui / 'assets' / 'eva.ico'))
 app = COLLECT(exe, a.binaries, a.datas, name='EVA', upx=False)

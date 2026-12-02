@@ -13,6 +13,55 @@ from comandos_voz import preparar_comando, normalizar_intencion
 from eva_inteligencia.contexto import analizar_contexto, validar_contexto
 from ordenes_compuestas import detectar_compuesta, titulo_literal
 from eva_inteligencia.parametros import extraer_parametros, validar_accion
+from tiempo_eva import interpretar_momento_alarma
+
+
+VERBO_MUSICAL = r'(?:reproduce|reproducir|ponme|pon|quiero escuchar|quiero o[ií]r|escuchar)'
+ARTISTA_MUSICAL = (r'(?:la\s+)?(?:m[uú]sica|canciones|una\s+canci[oó]n(?:\s+cualquiera)?)'
+                   r'\s+(?:(?:de|en)\s+spotify\s+)?de\s+')
+CONTINUACION_MUSICAL = re.compile(
+    r'(?:si )?(?:su musica )?(?:reproducelo|reproducela|reprudcelo|reprudcela|ponlo|ponla)'
+    r'(?: (?:aqui|ahora|en spotify))*(?: no (?:lo )?escucho)?|no (?:lo )?escucho'
+)
+ELECCION_MUSICAL = re.compile(
+    r'(?:(?:reproduce|pon|ponme|quiero escuchar) )?'
+    r'(?:spotify|cualquiera|(?:una )?cancion cualquiera|cualquier cancion)'
+    r'(?: (?:aqui|ahora|en spotify))*'
+)
+PETICION_RECORDATORIO = re.compile(
+    r'^(?:por favor )?(?:recuerdame|recordame|recuerda me|avisame|'
+    r'(?:crea|crear|pon|poner|programa|programar|guarda|guardar|agrega|agregar|anade|anadir) (?:un )?recordatorio|'
+    r'(?:necesito|quiero) que me (?:avises|recuerdes))\b'
+)
+_FECHA_RELATIVA = r'(?<!de la )\b(?:pasado ma[nñ]ana|ma[nñ]ana|hoy)\b'
+PETICION_ALARMA = re.compile(
+    r'^(?:por favor )?(?:(?:pon|ponme|poner|crea|crear|programa|programar|configura|configurar) (?:una )?alarma|'
+    r'alarma|despiertame)\b'
+)
+
+
+def _quitar_indicaciones_musicales(texto):
+    return re.sub(r'(?:[\s,]+(?:en spotify|aqu[ií]|por favor))+$', '', texto).strip()
+
+
+def pedido_musical(texto):
+    """Extrae el objeto de una petición musical con el verbo delante o detrás."""
+    texto = _quitar_indicaciones_musicales(texto)
+    inicio = re.match(r'^(?:por favor[,\s]+)?' + VERBO_MUSICAL + r'(?:\s+|$)', texto)
+    if inicio:
+        return texto[inicio.end():].strip()
+    al_final = re.fullmatch(r'(?:por favor[,\s]+)?(' + ARTISTA_MUSICAL + r'.+?)[\s,]+'
+                           + VERBO_MUSICAL + r'(?: ahora)?', texto)
+    if al_final and not re.search(r'\b(?:no|nunca|jam[aá]s)$', al_final[1]):
+        return _quitar_indicaciones_musicales(al_final[1])
+    return None
+
+
+def artista_musical(pedido):
+    artista = re.fullmatch(ARTISTA_MUSICAL + r'(.+)', pedido)
+    if artista:
+        return re.sub(r'[\s,]+ahora$', '', _quitar_indicaciones_musicales(artista[1]))
+    return None
 
 
 def es_consulta_personal(texto):
@@ -27,15 +76,18 @@ def es_consulta_personal(texto):
 
 
 def preparar_recordatorio(texto, ahora):
-    """Validar fecha, hora y descripción completas sin el clasificador.
-
-    Los alias tradicionales de Whisper se normalizan sólo en el prefijo.
-    Las alternativas AM/PM se calculan con el mismo extractor y fecha anclada;
-    ninguna de ellas se elige ni se guarda sin la respuesta del usuario.
-    """
+    """Validar una solicitud y recordar su texto si sólo falta la hora."""
     texto = preparar_comando(texto)
-    texto = re.sub(r'^rec(?:u[eé]rdame|[oó]rdame|uerda\s+me)\b[\s,;:]*',
-                   'recuérdame ', texto)
+    prefijo = re.match(
+        r'^(?:por favor\s+)?(?:rec(?:u[eé]rdame|[oó]rdame|uerda\s+me)|av[ií]same|'
+        r'(?:crea|crear|pon|poner|programa|programar|guarda|guardar|agrega|agregar|a[nñ]ade|a[nñ]adir)'
+        r'\s+(?:un\s+)?recordatorio|(?:necesito|quiero) que me (?:avises|recuerdes))\b[\s,;:]*',
+        texto,
+    )
+    if prefijo:
+        cuerpo = re.sub(r'^que diga(?: que)?\s+', '', texto[prefijo.end():])
+        texto = 'recuérdame ' + cuerpo
+    texto = re.sub(r'\b([ap])\.\s*m\b\.?', r'\1m', texto)
     resultado = extraer_parametros('crear_recordatorio', texto, ahora)
     if resultado['estado'] == 'propuesta':
         return resultado
@@ -46,10 +98,47 @@ def preparar_recordatorio(texto, ahora):
             alternativas[periodo] = alternativa['parametros']
     if alternativas:
         resultado['pendiente'] = {'tipo': 'periodo', 'alternativas': alternativas}
-        resultado['pregunta'] += ' Responde «de la mañana» o «de la tarde», o repite la instrucción completa. Puedes cancelar.'
-    else:
-        resultado['pregunta'] += ' Repite el recordatorio completo con su descripción, fecha y hora.'
+        resultado['pregunta'] = '¿De la mañana o de la tarde?'
+    elif (prefijo and cuerpo and not re.search(r'\b(?:a las?|en|dentro de)\s+(?:\d|media hora|una hora)', cuerpo)
+          and resultado['pregunta'].startswith(('Indica una sola fecha completa', 'Indica una hora exacta'))):
+        resultado['pendiente'] = {'tipo': 'hora_recordatorio', 'texto': texto}
+        resultado['pregunta'] = ('¿A qué hora quieres el recordatorio?' if resultado['pregunta'].startswith('Indica una hora exacta')
+                                  else '¿Qué día y a qué hora quieres el recordatorio?')
     return resultado
+
+
+def _completar_hora_recordatorio(texto, respuesta, ahora):
+    respuesta = re.sub(r'^(?:la )?hora(?: es)?[\s,:]+', '', respuesta)
+    if re.match(r'^\d{1,2}:\d{2}\b', respuesta):
+        respuesta = 'a las ' + respuesta
+    if not re.match(r'^(?:(?:para )?(?:hoy|(?:pasado )?ma[nñ]ana)\s+)?(?:a las?|en|dentro de)\s+', respuesta):
+        return None
+    revision = preparar_alarma('alarma ' + respuesta, ahora)
+    if 'momento' not in revision and 'pendiente' not in revision:
+        return revision
+    fecha_original = re.search(_FECHA_RELATIVA, texto)
+    fecha_respuesta = re.search(_FECHA_RELATIVA, respuesta)
+    if fecha_original and fecha_respuesta and fecha_original[0] == fecha_respuesta[0]:
+        inicio, fin = fecha_respuesta.span()
+        respuesta = (respuesta[:inicio] + ' ' + respuesta[fin:]).strip()
+    return preparar_recordatorio(texto + ' ' + respuesta, ahora)
+
+
+def preparar_alarma(texto, ahora):
+    try:
+        return {'momento': interpretar_momento_alarma(texto, ahora)}
+    except (ValueError, OverflowError, OSError) as error:
+        pregunta = str(error)
+    alternativas = {}
+    for periodo, sufijo in (('am', ' de la mañana'), ('pm', ' de la tarde')):
+        try:
+            alternativas[periodo] = interpretar_momento_alarma(texto + sufijo, ahora)
+        except (ValueError, OverflowError, OSError):
+            continue
+    if alternativas:
+        return {'pregunta': '¿De la mañana o de la tarde?',
+                'pendiente': {'tipo': 'periodo_alarma', 'alternativas': alternativas}}
+    return {'pregunta': pregunta}
 
 
 def aclaracion_musical(texto):
@@ -64,9 +153,8 @@ def aclaracion_musical(texto):
     if ((contexto and contexto['tipo'] in ('historial_musical_ausente', 'referencia_sin_resolver'))
             or normalizar_intencion(canonico) in ('reproduce musica', 'reproduce la musica',
                 'reproduce mi musica', 'reproduce una cancion', 'reproduce algo',
-                'reproduce una cancion cualquiera')):
-        return ('No dispongo de ese contexto musical. Indica «la canción» y su título, '
-                'o pide continuar la reproducción. Puedes cancelar.')
+                'reproduce una cancion cualquiera', 'reproduce cualquier cancion')):
+        return '¿Qué artista o canción quieres escuchar?'
     return None
 
 
@@ -83,6 +171,13 @@ class SeguimientoAclaraciones:
         self._bloqueo = threading.Lock()
         self._turno = 0
         self._pendiente = None
+        self._spotify = None
+
+    def recordar_spotify(self, consulta, artista, turno, uri=None):
+        with self._bloqueo:
+            if turno == self._turno:
+                datos = {"consulta": consulta, "artista": artista, "uri": uri}
+                self._spotify = (datos, self._reloj() + self._caducidad)
 
     def guardar(self, datos, turno, *, vence=None):
         with self._bloqueo:
@@ -103,6 +198,7 @@ class SeguimientoAclaraciones:
             self._turno += 1
             turno = self._turno
             pendiente, self._pendiente = self._pendiente, None
+            spotify, self._spotify = self._spotify, None
         cancelacion = t in ('cancelar', 'cancela', 'cancelar aclaracion', 'cancela la aclaracion', 'olvida eso', 'no')
         periodos = {'de la manana': 'am', 'por la manana': 'am', 'am': 'am',
                     'de la tarde': 'pm', 'por la tarde': 'pm', 'de la noche': 'pm', 'pm': 'pm'}
@@ -134,6 +230,33 @@ class SeguimientoAclaraciones:
         if cancelacion:
             return mensaje('Aclaración cancelada. No se realizó ninguna acción pendiente.' if pendiente
                            else 'No hay una aclaración pendiente que cancelar.')
+        if pendiente and pendiente[0]['tipo'] == 'hora_recordatorio' and self._reloj() < pendiente[1]:
+            complemento = _completar_hora_recordatorio(pendiente[0]['texto'], original, ahora)
+            if complemento:
+                if complemento['estado'] == 'propuesta':
+                    return turno, {'tipo': 'recordatorio', 'parametros': complemento['parametros']}
+                self.guardar(complemento.get('pendiente', pendiente[0]), turno, vence=pendiente[1])
+                return mensaje(complemento['pregunta'])
+        if pendiente is None and spotify and self._reloj() < spotify[1]:
+            ultimo = spotify[0]
+            if CONTINUACION_MUSICAL.fullmatch(t):
+                return turno, dict(ultimo, tipo="spotify_seguimiento", revisar_audio="escucho" in t,
+                                   conservar_reproduccion="aqui" in t.split())
+            if ELECCION_MUSICAL.fullmatch(t):
+                return turno, dict(ultimo, tipo="spotify_seguimiento", revisar_audio=False,
+                                   conservar_reproduccion=True)
+            correccion = re.fullmatch(r"de\s+(.+)", original)
+            if correccion and ultimo["artista"]:
+                consulta = artista_musical("música de " + correccion[1])
+                return turno, {"tipo": "spotify_seguimiento", "consulta": consulta,
+                               "artista": True, "uri": None, "revisar_audio": False}
+        if pendiente and pendiente[0]['tipo'] == 'musica' and self._reloj() < pendiente[1]:
+            artista = artista_musical(original)
+            if not artista and original.startswith('de '):
+                artista = artista_musical('música ' + original)
+            if artista:
+                return turno, {"tipo": "spotify_seguimiento", "consulta": artista,
+                               "artista": True, "uri": None, "revisar_audio": False}
         if not es_respuesta:
             return turno, None  # Comando independiente; no concatenar texto libre.
         if pendiente is None or self._reloj() >= pendiente[1]:
@@ -152,6 +275,14 @@ class SeguimientoAclaraciones:
                 if momento > ahora:
                     return turno, {'tipo': 'recordatorio', 'parametros': parametros}
             return mensaje('Esa fecha y hora no son válidas o ya pasaron. Repite el recordatorio completo.')
+        if datos['tipo'] == 'periodo_alarma':
+            momento = datos['alternativas'].get(periodos.get(t))
+            if hora_completa:
+                momento = next((m for m in datos['alternativas'].values()
+                    if (m.hour, m.minute) == (int(hora_completa[1]), int(hora_completa[2]))), None)
+            if momento is not None and momento > ahora:
+                return turno, {'tipo': 'alarma', 'momento': momento}
+            return mensaje('La hora elegida no es válida o ya pasó. Indica otra hora para la alarma.')
         if datos['tipo'] == 'musica' and titulo:
             consulta = titulo[1].strip()
             if detectar_compuesta('reproduce la canción ' + consulta):

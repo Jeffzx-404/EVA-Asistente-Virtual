@@ -7,7 +7,7 @@ import "components"
 Window {
     id:win
     objectName:"evaFaceWindow"
-    title:integratedBackend?"EVA · Interfaz holográfica":"EVA · Hologram Face V1 · Demostración independiente"
+    title:integratedBackend?"EVA":"EVA · Hologram Face V1 · Demostración independiente"
     width:1338;height:753;minimumWidth:900;minimumHeight:600
     visible:true;color:"#030916"
     property string activePage:"Conversación"
@@ -19,6 +19,7 @@ Window {
     Connections {
         target:win.integratedBackend
         function onMessage(speaker,text){conversation.appendReal(speaker,text)}
+        function onAgendaNotice(text){win.notify(text)}
         function onChanged(){win.visualState=win.integratedBackend.state}
         function onCloseRequested(){win.close()}
     }
@@ -37,7 +38,9 @@ Window {
     }
     Shortcut { sequence:"F8";enabled:win.demoLipSync && !win.introRunning;onActivated:win.lipSync.play() }
     Shortcut { sequence:"Escape";enabled:(win.demoLipSync || win.integratedBackend!==null) && !win.introRunning;onActivated:win.lipSync.stop() }
-    onVisibilityChanged:visibility=>{if(lipSync)lipSync.setPaused(visibility===Window.Minimized)}
+    onVisibilityChanged:visibility=>{
+        if(lipSync && !integratedBackend)lipSync.setPaused(visibility===Window.Minimized)
+    }
     function startIntro(){if(startupLoader.item)startupLoader.item.start()}
     function finishIntro(skipped){
         if(introFinished)return
@@ -127,7 +130,7 @@ Window {
                         c.globalAlpha=1;c.shadowBlur=14;c.shadowColor="#773eff";c.beginPath();c.moveTo(0,35);c.bezierCurveTo(120,50,110,110,width,70);c.stroke()}
                 }
                 Column{id:sidebarFooter;x:30;y:598;spacing:6
-                    Text{text:"EVA v5.3";color:"#f1f4ff";font.pixelSize:21}
+                    Text{text:"EVA v5.3.1";color:"#f1f4ff";font.pixelSize:21}
                     Text{text:"● Operativa";color:"#00ef96";font.pixelSize:19}
                 }
             }
@@ -137,10 +140,12 @@ Window {
                 width:520;height:659
                 page:win.activePage
                 realConversation:win.integratedBackend!==null
+                backend:win.integratedBackend
                 reducedMotion:win.reducedMotion
                 onReducedMotionRequested:value=>win.reducedMotion=value
                 onExportRequested:transcript=>{win.exportText=transcript;saveDialog.open()}
                 onNotice:message=>win.notify(message)
+                onServicesRequested:win.activePage="Servicios"
             }
             Item {
                 id:faceArea;objectName:"faceArea"
@@ -168,6 +173,15 @@ Window {
                 width:373;height:557
                 onDetailsRequested:section=>win.notify(section+": valores simulados para reproducir la referencia. No se monitoriza el equipo.")
             }
+            SpotifyPlayer {
+                anchors.right:metrics.right
+                anchors.top:metrics.bottom
+                anchors.topMargin:16
+                width:metrics.width
+                backend:win.integratedBackend
+                reducedMotion:win.reducedMotion
+                onNotice: message=>win.notify(message)
+            }
             Canvas {
                 x:inputBar.x-140;y:inputBar.y-25;width:inputBar.width+280;height:150
                 opacity:.55
@@ -186,7 +200,10 @@ Window {
                 TextField {
                     id:composer;objectName:"messageInput"
                     anchors.left:inputDivider.right;anchors.leftMargin:23;anchors.right:sendButton.left;anchors.rightMargin:17;anchors.verticalCenter:parent.verticalCenter;height:53
-                    placeholderText:"Escribe un mensaje a EVA...";font.pixelSize:21;color:"#edf6ff";placeholderTextColor:"#afbed5"
+                    placeholderText:win.integratedBackend && win.activePage==="Alarmas" ? "Pon una alarma mañana a las 07:00"
+                        : win.integratedBackend && win.activePage==="Recordatorios" ? "Recuérdame estudiar en 10 minutos"
+                        : "Escribe un mensaje a EVA..."
+                    font.pixelSize:21;color:"#edf6ff";placeholderTextColor:"#afbed5"
                     selectByMouse:true;selectionColor:"#4b3790";background:Item{}
                     onAccepted:win.sendMessage()
                     Accessible.name:"Escribe un mensaje a EVA"

@@ -4,6 +4,7 @@ import re
 
 NUMEROS = {
     "cero": 0,
+    "un": 1,
     "una": 1,
     "uno": 1,
     "dos": 2,
@@ -58,11 +59,12 @@ def interpretar_momento_alarma(texto, ahora=None):
         ahora = ahora.astimezone().replace(tzinfo=None)
     comando = preparar_comando(texto)
     orden = re.fullmatch(
-        r'(?:por favor\s+)?(?:(?:pon|poner|crea|crear|programa|programar) '
+        r'(?:por favor\s+)?(?:(?:pon|ponme|poner|crea|crear|programa|programar|configura|configurar) '
         r'(?:una )?alarma|alarma|despi[eé]rtame)\b\s*(.*?)(?:\s+por favor)?', comando)
     if not orden or not orden[1]:
         raise ValueError('Indica la fecha y una hora completa para la alarma.')
     temporal = re.sub(r'\bpara (las|la)\b', r'a \1', orden[1])
+    temporal = re.sub(r'\b([ap])\.\s*m\b\.?', r'\1m', temporal)
     # Primero respetar la fecha o duración originales. Las otras alternativas
     # sólo pueden completar una hora sola: dos fechas o texto sobrante fallan.
     candidatos = ((temporal, False), ('hoy ' + temporal, True),

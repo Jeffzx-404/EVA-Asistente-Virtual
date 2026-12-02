@@ -305,7 +305,7 @@ class AlmacenJSON:
                        f"Se conserva el original y una copia en {copia}. ")
             if not self.reparar:
                 raise ErrorPersistencia(mensaje + "No se modificarán los "
-                                        "recordatorios hasta recuperar el archivo.")
+                                        "datos hasta recuperar el archivo.")
             avisar(mensaje + "EVA usará valores seguros para los campos inválidos.")
         return normalizados
 

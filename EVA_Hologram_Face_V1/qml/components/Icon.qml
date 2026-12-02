@@ -39,6 +39,9 @@ Canvas {
         case "mic":rect(8,2,8,14,4);c.beginPath();c.moveTo(4,11);c.bezierCurveTo(4,23,20,23,20,11);c.stroke();path([[12,20],[12,24]],false);path([[8,24],[16,24]],false);break
         case "clip":c.beginPath();c.moveTo(11,17);c.lineTo(18,10);c.bezierCurveTo(24,4,17,-1,12,4);c.lineTo(3,13);c.bezierCurveTo(-3,20,5,27,11,21);c.lineTo(20,12);c.moveTo(7,16);c.lineTo(15,8);c.bezierCurveTo(18,5,20,8,17,11);c.lineTo(11,17);c.stroke();break
         case "close":path([[5,5],[19,19]],false);path([[19,5],[5,19]],false);break
+        case "pause":path([[9,5],[9,19]],false);path([[15,5],[15,19]],false);break
+        case "play":path([[7,5],[19,12],[7,19]],true);break
+        case "next":path([[4,5],[16,12],[4,19]],true);path([[20,5],[20,19]],false);break
         }
     }
 }

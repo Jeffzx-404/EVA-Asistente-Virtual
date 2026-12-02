@@ -5,10 +5,32 @@ The injected interface reuses main.py's existing minimal-start hook; main.py
 is executed only in that controlled context, never imported conventionally.
 """
 import importlib.util
-from queue import Queue,Empty
+from datetime import datetime
+from queue import Queue, Empty, Full
 import threading
 import time
 from PySide6.QtCore import QObject,Property,Signal,Slot,Qt
+import alarmas
+import gemini_control as gemini
+import spotify_control as spotify
+from recordatorios import obtener_recordatorios_pendientes
+from spotify_config import REDIRECT_PREDETERMINADO
+
+
+def agenda_snapshot():
+    records = obtener_recordatorios_pendientes()
+    alarms = alarmas.obtener_alarmas_pendientes()
+    entries = sorted(records or (), key=lambda r: (r['fecha'], r['hora'], r['minuto']))
+    return {
+        'alarms': [{'when': value.strftime('%d/%m/%Y %H:%M')} for value in alarms or ()],
+        'alarmsError': alarms is None,
+        'ringing': alarmas.alarma_sonando,
+        'reminders': [{'text': r['texto'], 'when': (
+            f"{datetime.strptime(r['fecha'], '%Y-%m-%d'):%d/%m/%Y} {r['hora']:02d}:{r['minuto']:02d}"
+        )} for r in entries],
+        'remindersError': records is None,
+    }
+
 
 class BackendInterface:
     solo_estados=True  # Suppress Tk, greetings and automatic startup in main.py.
@@ -31,6 +53,9 @@ class BackendInterface:
 
     def agregar_mensaje(self,persona,texto):
         self.emit('message',speaker=persona,text=str(texto))
+
+    def mostrar_reproductor_spotify(self, result):
+        self.emit('player', data=result)
 
     def iniciar_actividad(self,state):
         # Whisper model-loading notifications are not microphone capture.
@@ -55,12 +80,21 @@ class BackendInterface:
             if delivered.wait(.1):return True
         return False
 
-    def speak(self,text):
+    def avisar_recordatorio(self,texto):
+        if not self.mostrar_recordatorio(texto):
+            return False
+        self.speak(texto, registrar=False)
+        return True
+
+    def avisar_alarma(self,texto):
+        self.emit('alarm_notice',text=texto)
+
+    def speak(self,text,*,registrar=True):
         if self.closed.is_set():return
         with self.turn_lock:
             if self.closed.is_set():return
             self.module.medir_primera_respuesta()
-            self.agregar_mensaje('EVA',text)
+            if registrar:self.agregar_mensaje('EVA',text)
             finished=threading.Event()
             with self.waiter_lock:self.waiters.add(finished)
             self.emit('speech',text=str(text),ack=finished)
@@ -96,12 +130,37 @@ class BackendInterface:
             return original_listen(source,*args,**kwargs)
         m.reconocedor.listen=bounded_listen
         if self.adapter.start_services:
+            m.iniciar_alarmas(m.avisar_alarma)
             m.iniciar_recordatorios(m.avisar_recordatorio)
         self.emit('ready')
         try:
             while not self.closed.is_set():
                 try:job,kind,value=self.jobs.get(timeout=.1)
                 except Empty:continue
+                if kind == 'agenda':
+                    try:
+                        self.emit('agenda', data=agenda_snapshot())
+                    except Exception:
+                        self.emit('agenda', data={'remindersError': True, 'alarmsError': True})
+                    finally:
+                        self.jobs.task_done()
+                    continue
+                if kind == 'player_control':
+                    try:
+                        commands = {
+                            'pause': m.pausar_musica,
+                            'resume': m.continuar_musica,
+                            'next': m.siguiente_cancion,
+                        }
+                        result = commands[value]()
+                        self.emit('player_done', action=value, data=result)
+                    except Exception:
+                        self.emit('player_done', action=value, data={
+                            'exito': False, 'mensaje': 'No se pudo enviar el control a Spotify.',
+                        })
+                    finally:
+                        self.jobs.task_done()
+                    continue
                 self.current=job
                 try:
                     with self.turn_lock:
@@ -151,6 +210,11 @@ class BackendAdapter(QObject):
     message=Signal(str,str)
     closeRequested=Signal()
     stopped=Signal()
+    agendaChanged=Signal()
+    agendaNotice=Signal(str)
+    servicesChanged=Signal()
+    playerChanged=Signal()
+    playerNotice=Signal(str)
 
     def __init__(self,voice,parent=None,*,start_services=True,microphone=True):
         super().__init__(parent)
@@ -159,6 +223,15 @@ class BackendAdapter(QObject):
         self._ready=False;self._closed=False;self._pending=0;self._phase='PROCESANDO';self._active_job=0
         self._voice_ack=None;self._state='PROCESANDO';self.error=None
         self.worker=threading.Thread(target=self._run,name='EVA-backend-Qt',daemon=True)
+        self._agenda = {}
+        self._agenda_pending = False
+        self._services = {}
+        self._service_action = 'loading'
+        self._service_messages = {}
+        self._service_jobs = Queue(maxsize=1)
+        self.service_worker = threading.Thread(target=self._run_services, name='EVA-services-Qt', daemon=True)
+        self._player = {}
+        self._player_pending = False
         self.closer=None
         self.event.connect(self._receive,Qt.ConnectionType.QueuedConnection)
         voice.changed.connect(self._update_state)
@@ -169,8 +242,109 @@ class BackendAdapter(QObject):
     busy=Property(bool,lambda self:self._pending>0 or self.voice.busy or not self._ready,notify=changed)
     state=Property(str,lambda self:self._state,notify=changed)
     canListen=Property(bool,lambda self:self.microphone_enabled and self._ready and not self._closed and self._pending==0 and not self.voice.busy,notify=changed)
+    agenda = Property('QVariantMap', lambda self: self._agenda, notify=agendaChanged)
+    services = Property('QVariantMap', lambda self: self._services, notify=servicesChanged)
+    serviceAction = Property(str, lambda self: self._service_action, notify=servicesChanged)
+    spotifyRedirect = Property(str, lambda self: REDIRECT_PREDETERMINADO, constant=True)
+    spotifyPlayer = Property('QVariantMap', lambda self: self._player, notify=playerChanged)
+    spotifyPlayerBusy = Property(bool, lambda self: self._player_pending, notify=playerChanged)
 
-    def start(self):self.worker.start()
+    def start(self):
+        self.service_worker.start()
+        self.worker.start()
+
+    def _run_services(self):
+        notices = {}
+        for name, initialize in (('gemini', gemini.recargar_gemini), ('spotify', spotify.inicializar_spotify)):
+            try:
+                initialize()
+            except Exception:
+                notices[name] = 'No se pudo cargar la configuración. Intenta conectar el servicio de nuevo.'
+        self.event.emit({'kind': 'service', 'action': 'loading', 'notices': notices})
+        actions = {
+            'spotify_disconnect': spotify.desconectar_spotify,
+            'gemini_disconnect': gemini.desconectar_gemini,
+            'gemini_test': gemini.probar_conexion_gemini,
+        }
+        while not self.interface.closed.is_set():
+            try:
+                action, first, second = self._service_jobs.get(timeout=.1)
+            except Empty:
+                continue
+            try:
+                if self.interface.closed.is_set():
+                    return
+                if action == 'spotify_connect':
+                    result = spotify.guardar_configuracion(first, second)
+                    if result['exito']:
+                        result = spotify.conectar_spotify(cancelar=self.interface.closed)
+                elif action == 'gemini_save':
+                    result = gemini.guardar_configuracion_gemini(first)
+                    if result['exito']:
+                        result = gemini.probar_conexion_gemini()
+                else:
+                    result = actions[action]()
+                notice = result.get('mensaje', '') if not result['exito'] else ''
+            except Exception:
+                notice = 'No se pudo completar la operación. Revisa la configuración e inténtalo otra vez.'
+            finally:
+                self._service_jobs.task_done()
+            self.event.emit({'kind': 'service', 'action': action, 'notice': notice})
+
+    def _refresh_services(self):
+        spotify_status = spotify.consultar_estado()
+        gemini_status = gemini.consultar_estado_gemini()
+        for name, status in (('spotify', spotify_status), ('gemini', gemini_status)):
+            status['notice'] = self._service_messages.get(name, '')
+        self._services = {'spotify': spotify_status, 'gemini': gemini_status}
+        self.servicesChanged.emit()
+
+    @Slot(str, str, str, result=bool)
+    def configureService(self, action, first, second):
+        if self._closed or self._service_action or action not in (
+            'spotify_connect', 'spotify_disconnect', 'gemini_save', 'gemini_test', 'gemini_disconnect',
+        ):
+            return False
+        self._service_action = action
+        self._service_messages.pop(action.split('_', 1)[0], None)
+        self._service_jobs.put_nowait((action, first, second))
+        self._refresh_services()
+        return True
+
+    @Slot()
+    def refreshAgenda(self):
+        if self._agenda_pending or not self.ready:
+            return
+        try:
+            self.interface.jobs.put_nowait((0, 'agenda', None))
+        except Full:
+            return
+        self._agenda_pending = True
+
+    @Slot()
+    def stopAlarm(self):
+        if self.ready and alarmas.detener_alarma():
+            self.refreshAgenda()
+
+    @Slot(str, result=bool)
+    def controlSpotify(self, action):
+        if (not self.ready or self._player_pending or not self._player
+                or action not in ('pause', 'resume', 'next')):
+            return False
+        try:
+            self.interface.jobs.put_nowait((0, 'player_control', action))
+        except Full:
+            return False
+        self._player_pending = True
+        self.playerChanged.emit()
+        return True
+
+    def _update_player(self, result):
+        if result.get('titulo'):
+            self._player = {key: result[key] for key in ('titulo', 'artista', 'reproduciendo')}
+            self._player['dispositivo'] = result.get('dispositivo', '')
+        elif self._player and 'reproduciendo' in result:
+            self._player = {**self._player, 'reproduciendo': result['reproduciendo']}
 
     def _run(self):
         try:
@@ -208,15 +382,55 @@ class BackendAdapter(QObject):
             if event.get('ack'):event['ack'].set()
             return
         kind=event['kind'];job=event.get('job',0)
+        if kind=='player':
+            self._update_player(event['data'])
+            self.playerChanged.emit()
+            return
+        if kind=='player_done':
+            self._player_pending = False
+            result = event['data']
+            if not result['exito']:
+                self.playerNotice.emit(result['mensaje'])
+            elif event['action'] == 'next' and not result.get('titulo'):
+                self._player = {}
+                self.playerNotice.emit('Spotify aceptó saltar la canción. Todavía no confirmó el título.')
+            else:
+                self._update_player(result)
+            self.playerChanged.emit()
+            return
+        if kind=='agenda':
+            self._agenda_pending = False
+            if self._agenda != event['data']:
+                self._agenda = event['data']
+                self.agendaChanged.emit()
+            return
+        if kind=='service':
+            self._service_action = ''
+            self._service_messages.update(event.get('notices', {}))
+            if event.get('notice'):
+                self._service_messages[event['action'].split('_', 1)[0]] = event['notice']
+            self._refresh_services()
+            if event['action'] == 'spotify_disconnect':
+                self._player = {}
+                self.playerChanged.emit()
+            return
         if kind=='ready':self._ready=True
         elif kind=='message':self.message.emit(event['speaker'],event['text'])
         elif kind=='delivery':
-            self.message.emit('EVA',event['text']);event['ack'].set()
+            self.message.emit('EVA',event['text'])
+            self.agendaNotice.emit(event['text'])
+            event['ack'].set()
+        elif kind=='alarm_notice':
+            self.message.emit('EVA',event['text'])
+            self.agendaNotice.emit(event['text'])
+            self.refreshAgenda()
         elif kind=='phase':
             if job>=self._active_job:self._active_job=job;self._phase=event['phase']
         elif kind=='done':
             if job>=self._active_job:self._phase='PROCESANDO'
             self._pending=max(0,self._pending-1)
+            self._refresh_services()
+            self.refreshAgenda()
         elif kind=='speech':
             self._voice_ack=event['ack']
             if not self.voice.speak(event['text']):
@@ -256,4 +470,6 @@ class BackendAdapter(QObject):
     def join(self,timeout=8):
         if self.worker.is_alive():self.worker.join(timeout)
         if self.closer is not None:self.closer.join(timeout)
-        return not self.worker.is_alive() and (self.closer is None or not self.closer.is_alive())
+        if self.service_worker.is_alive():self.service_worker.join(timeout)
+        return (not self.worker.is_alive() and not self.service_worker.is_alive()
+                and (self.closer is None or not self.closer.is_alive()))
