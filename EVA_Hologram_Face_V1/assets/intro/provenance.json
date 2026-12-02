@@ -1,0 +1,25 @@
+{
+  "source_sha256": "6427b29b34ea0a0162baa653cfd315103aa5d21d149fa64a3fbbf11b222fb987",
+  "points": 320,
+  "low_quality_prefix": 112,
+  "minimum_source_alpha": 170,
+  "crop": [
+    160,
+    0,
+    1010,
+    1198
+  ],
+  "image_box": [
+    -20,
+    0,
+    530,
+    612
+  ],
+  "mask_source_rect": [
+    -24,
+    -24,
+    538,
+    648
+  ],
+  "description": "Derived coordinates and soft alpha mask only; original artwork unchanged"
+}

@@ -1,0 +1,3 @@
+-r requirements.txt
+# Optional voice mode, Windows SAPI5. Already available in Proyecto_EVA/.venv.
+pyttsx3==2.99; sys_platform == "win32"

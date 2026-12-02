@@ -2,11 +2,14 @@
 import threading
 import time
 import re
+from collections import deque
 
-MODELO_GEMINI = "gemini-3.6-flash"
+MODELO_GEMINI = "gemini-3.5-flash-lite"
+MODELO_RESPALDO = "gemini-3.6-flash"
 NO_CONFIGURADO = "Gemini no está configurado en este equipo."
 NO_DISPONIBLE = "No pude consultar Gemini en este momento. Inténtalo más tarde."
-ALTA_DEMANDA = "Gemini tiene mucha demanda en este momento. Inténtalo nuevamente en unos segundos."
+ALTA_DEMANDA = "Gemini no está disponible temporalmente. Vuelve a probar en unos momentos."
+TIEMPO_AGOTADO = "Gemini tardó demasiado en responder. Vuelve a probar en unos momentos."
 LIMITE_USO = "Gemini alcanzó un límite de uso. Espera un momento y revisa la cuota de tu proyecto antes de intentarlo otra vez."
 OCUPADO = "Estoy procesando otra consulta. Inténtalo nuevamente en unos segundos."
 COOLDOWN_SEGUNDOS = 60
@@ -18,6 +21,7 @@ _consulta = threading.Lock()
 _clave = ""
 _cargado = False
 _revision = 0
+_historial = deque(maxlen=4)
 _estado = "no_configurado"
 _mensaje = NO_CONFIGURADO
 _origen = ""
@@ -86,6 +90,7 @@ def recargar_gemini():
     global _clave, _cargado, _cliente, _revision, _estado, _mensaje, _origen
     with _inicializacion:
         _revision += 1
+        _historial.clear()
         _cliente = None
         _clave = ""
         _cargado = True
@@ -164,40 +169,52 @@ def preguntar_gemini(texto, *, _prueba=False):
     if not _consulta.acquire(blocking=False):
         return OCUPADO
     revision = None
+    clave = ""
     try:
         if not isinstance(texto, str) or not texto.strip():
             return "Escribe una pregunta para Gemini."
-        # El mismo bloqueo de consultas protege la lectura y escritura del momento.
-        # No dormir ni esperar: devolver inmediatamente mientras dure el cooldown.
-        if _ultimo_429 is not None and time.monotonic() - _ultimo_429 < COOLDOWN_SEGUNDOS:
-            return EN_COOLDOWN
         if not inicializar_gemini():
             return _mensaje
         with _inicializacion:
             revision = _revision
             cliente, clave = _cliente, _clave
+            if (_ultimo_429 is not None and _ultimo_429[0] == revision
+                    and time.monotonic() - _ultimo_429[1] < COOLDOWN_SEGUNDOS):
+                return EN_COOLDOWN
             if _prueba:
                 _estado, _mensaje = "probando", "Probando conexión con Gemini…"
-        respuesta = cliente.models.generate_content(
-            model=MODELO_GEMINI,
-            contents=texto.strip(),
-            config={
-                "system_instruction": "Esta es una prueba de conexión. Responde únicamente OK." if _prueba else (
-                    "Responde en español con lenguaje sencillo, claro y natural para un asistente de voz. "
-                    "Para preguntas generales, ofrece una explicación de aproximadamente 60 a 120 palabras. "
-                    "Usa menos palabras si la pregunta se responde claramente en pocas frases. "
-                    "Evita relleno, repeticiones, Markdown innecesario y listas largas, salvo que sean realmente útiles. "
-                    "Concluye la explicación de forma completa dentro de esa extensión. "
-                    "Responde únicamente con texto; no puedes ejecutar acciones en EVA."
-                ),
-                # 16 tokens agotaban la salida antes de producir texto (MAX_TOKENS).
-                "max_output_tokens": 256 if _prueba else 1024,
-                # El presupuesto incluye razonamiento y texto; reducir el razonamiento
-                # deja margen para las 60 a 120 palabras solicitadas.
-                **({} if _prueba else {"thinking_config": {"thinking_level": "minimal"}}),
-                "response_mime_type": "text/plain",
-            },
-        )
+            historial = () if _prueba else tuple(_historial)
+        config = {
+            "system_instruction": "Esta es una prueba de conexión. Responde únicamente OK." if _prueba else (
+                "Responde en español con lenguaje sencillo, claro y natural para un asistente de voz. "
+                "Para preguntas generales, ofrece una explicación de aproximadamente 60 a 120 palabras. "
+                "Usa menos palabras si la pregunta se responde claramente en pocas frases. "
+                "Evita relleno, repeticiones, Markdown innecesario y listas largas, salvo que sean realmente útiles. "
+                "Concluye la explicación de forma completa dentro de esa extensión. "
+                "EVA puede realizar acciones locales mediante sus propios comandos. "
+                "Si la petición parece una orden de EVA y le falta precisión, "
+                "pide que indique la acción y su objetivo. No declares que ejecutaste una acción."
+            ),
+            # 16 tokens agotaban la salida antes de producir texto (MAX_TOKENS).
+            "max_output_tokens": 256 if _prueba else 1024,
+            "response_mime_type": "text/plain",
+        }
+        pregunta = texto.strip()
+        mensajes = [
+            {"role": rol, "parts": [{"text": frase}]}
+            for consulta, respuesta_previa in historial
+            for rol, frase in (("user", consulta), ("model", respuesta_previa))
+        ]
+        mensajes.append({"role": "user", "parts": [{"text": pregunta}]})
+        try:
+            respuesta = cliente.models.generate_content(model=MODELO_GEMINI, contents=mensajes, config=config)
+        except Exception as error:
+            if str(getattr(error, "code", None)) not in ("404", "503", "504"):
+                raise
+            with _inicializacion:
+                if revision != _revision:
+                    return "La configuración de Gemini cambió. Inténtalo nuevamente."
+            respuesta = cliente.models.generate_content(model=MODELO_RESPALDO, contents=mensajes, config=config)
         contenido = respuesta.text
         if not isinstance(contenido, str) or not contenido.strip():
             agotado = any(getattr(c.finish_reason, "value", c.finish_reason) == "MAX_TOKENS"
@@ -214,21 +231,29 @@ def preguntar_gemini(texto, *, _prueba=False):
         with _inicializacion:
             if revision != _revision:
                 return "La configuración de Gemini cambió. Inténtalo nuevamente."
+            if not _prueba:
+                consulta_segura = pregunta.replace(clave, "[dato privado]") if clave else pregunta
+                _historial.append((consulta_segura[:1800], contenido[:1800]))
             _estado, _mensaje = "conectado", "Conexión con Gemini verificada."
         return contenido
     except Exception as error:
-        # Inspeccionar solo en memoria; nunca imprimir el error completo.
+        # Usar códigos estructurados. El cuerpo puede incluir información privada.
         codigo = getattr(error, "code", None)
         estado = str(getattr(error, "status", "")).upper()
-        detalle = str(error).casefold()
         if str(codigo) == "429" or estado == "RESOURCE_EXHAUSTED":
-            _ultimo_429 = time.monotonic()
+            _ultimo_429 = (revision, time.monotonic())
             _diagnosticar_429(error, clave)
             mensaje = LIMITE_USO
-        elif (str(codigo) == "503" or estado == "UNAVAILABLE"
-                or any(marca in detalle for marca in
-                       ("503", "unavailable", "alta demanda", "high demand"))):
+        elif str(codigo) == "503" or estado == "UNAVAILABLE":
             mensaje = ALTA_DEMANDA
+        elif str(codigo) == "504" or estado == "DEADLINE_EXCEEDED":
+            mensaje = TIEMPO_AGOTADO
+        elif str(codigo) == "400" or estado == "INVALID_ARGUMENT":
+            mensaje = "Google rechazó la solicitud de Gemini. Comprueba que la clave de Google AI Studio sea válida y vuelve a probar."
+        elif str(codigo) in ("401", "403") or estado in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+            mensaje = "Gemini rechazó el acceso. Revisa la clave y los permisos de su proyecto en Google AI Studio."
+        elif str(codigo) == "404" or estado == "NOT_FOUND":
+            mensaje = "El modelo de Gemini no está disponible para este proyecto de Google AI Studio."
         else:
             mensaje = NO_DISPONIBLE
         with _inicializacion:

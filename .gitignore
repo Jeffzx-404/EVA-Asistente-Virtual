@@ -5,6 +5,10 @@
 # Entorno virtual de Python
 .venv/
 venv/
+.env
+.env.*
+/build/
+/dist/
 
 # Configuración privada de Spotify
 config.py
@@ -33,3 +37,6 @@ recordatorios.json
 AGENTS.md
 
 /tests/
+
+# Modelos alternativos e informes locales; el modelo oficial está en modelos/.
+/eva_inteligencia/experimentos/

@@ -1,3 +1,4 @@
+import errno
 import os
 import re
 import time
@@ -13,6 +14,10 @@ _bloqueo = threading.RLock()
 MENSAJE_NO_DISPONIBLE = "Spotify no está configurado en este equipo."
 
 
+class _ErrorConexion(Exception):
+    """Fallo del flujo local con mensaje apto para la interfaz."""
+
+
 def spotify_disponible():
     return estado_spotify == "conectado" and spotify is not None
 
@@ -25,8 +30,14 @@ def _registrar_error(error):
     global estado_spotify, motivo_spotify
     codigo = getattr(error, "http_status", None)
     # Un error operativo no desactiva toda la integración.
-    if codigo in (400, 403, 404, 429):
-        return _fallo("No pude completar la operación en Spotify. Comprueba la reproducción y el dispositivo.")
+    if codigo == 403:
+        return _fallo("Spotify denegó el control. Comprueba que la cuenta conectada tenga Premium y que el dispositivo permita control remoto.")
+    if codigo == 404:
+        return _fallo("Spotify no encontró el reproductor. Abre Spotify con la misma cuenta y vuelve a intentarlo.")
+    if codigo == 429:
+        return _fallo("Spotify alcanzó su límite de solicitudes. Espera un momento y vuelve a intentarlo.")
+    if codigo == 400:
+        return _fallo("Spotify rechazó esta orden. Comprueba que la canción esté disponible y que el reproductor siga abierto.")
     sesion_rechazada = (codigo == 401 or
                        getattr(error, "error", None) in ("invalid_grant", "invalid_client"))
     _estado("error", "La sesión fue rechazada. Conecta de nuevo." if sesion_rechazada else "Spotify no está disponible temporalmente.")
@@ -151,7 +162,7 @@ def inicializar_spotify():
                 _estado("error", "No se pudo recuperar Spotify. Revisa la configuración o conecta de nuevo.")
 
 
-def conectar_spotify():
+def conectar_spotify(*, cancelar=None):
     """Única entrada de autorización interactiva; llamar desde un trabajador."""
     global _conexion_activa, _revision, spotify
     with _bloqueo:
@@ -207,22 +218,24 @@ def conectar_spotify():
         with ServidorCallback(("127.0.0.1", uri.port), Callback) as servidor:
             servidor.timeout = 0.5
             if not webbrowser.open(auth.get_authorize_url(state=state)):
-                raise ValueError("No se pudo abrir el navegador.")
+                raise _ErrorConexion("No se pudo abrir el navegador predeterminado de Windows.")
             limite = time.monotonic() + 120
             while not resultado and time.monotonic() < limite:
+                if cancelar is not None and cancelar.is_set():
+                    return _fallo("La conexión fue cancelada.")
                 with _bloqueo:
                     if revision != _revision:
                         return _fallo("La conexión fue cancelada por un cambio de configuración.")
                 servidor.handle_request()
         if "error" in resultado:
-            raise ValueError("Autorización rechazada o cancelada.")
+            raise _ErrorConexion("La autorización se rechazó o canceló en Spotify. Pulsa Guardar y conectar para volver a intentarlo.")
         codigo = resultado.get("code", [None])[0]
         if not codigo:
-            raise ValueError("No se recibió una autorización válida a tiempo.")
+            raise _ErrorConexion("Spotify no devolvió la autorización. Usa la dirección de retorno exacta del panel y autoriza en el navegador dentro de 2 minutos.")
         auth.get_access_token(code=codigo, check_cache=False)
         cliente = _cliente(auth)
         with _bloqueo:
-            if revision != _revision:
+            if revision != _revision or (cancelar is not None and cancelar.is_set()):
                 return _fallo("La configuración cambió; conecta de nuevo.")
             persistencia = SesionProtegida(configuracion)
             persistencia.save_token_to_cache(cache.get_cached_token())
@@ -231,11 +244,27 @@ def conectar_spotify():
             spotify = cliente
             _estado("conectado", "Conectado")
         return {"exito": True}
-    except Exception:
+    except Exception as error:
+        http = getattr(error, 'http_status', None)
+        oauth = getattr(error, 'error', None)
+        if isinstance(error, _ErrorConexion):
+            mensaje = str(error)
+        elif isinstance(error, OSError) and (error.errno == errno.EADDRINUSE or getattr(error, 'winerror', None) == 10048):
+            mensaje = "El puerto de la dirección de retorno está ocupado. Cierra otra conexión de EVA o registra y usa un puerto distinto."
+        elif http == 403:
+            mensaje = "Spotify denegó el acceso. Verifica que tu cuenta esté autorizada en la app de Spotify y que su titular tenga Premium."
+        elif oauth == 'invalid_client':
+            mensaje = "Spotify rechazó el Client ID. Copia el Client ID de tu app desde el panel de Spotify."
+        elif http == 401 or oauth == 'invalid_grant':
+            mensaje = "Spotify rechazó la autorización. Comprueba la dirección de retorno y vuelve a autorizar en el navegador."
+        elif http == 429:
+            mensaje = "Spotify alcanzó su límite de solicitudes. Espera antes de volver a conectar."
+        else:
+            mensaje = "No se pudo conectar con Spotify. Revisa internet e inténtalo de nuevo."
         with _bloqueo:
             if revision == _revision:
-                _estado("error", "No se pudo conectar. Revisa internet, el Redirect URI y el puerto; autoriza antes de 120 segundos.")
-        return _fallo("No se pudo conectar con Spotify. Puedes intentarlo de nuevo.")
+                _estado("error", mensaje)
+        return _fallo(mensaje)
     finally:
         with _bloqueo:
             _conexion_activa = False
@@ -277,37 +306,34 @@ def _operacion_segura(funcion=None, *, consulta=False):
     return decorar(funcion) if funcion is not None else decorar
 
 
-def _buscar_cancion(nombre):
-
+def _buscar_pistas(consulta):
     resultado = spotify.search(
-        q=nombre,
+        q=consulta,
         type="track",
         limit=10
     )
+    return [pista for pista in resultado["tracks"]["items"]
+            if pista and pista.get("uri") and pista.get("is_playable", True)]
 
-    canciones = resultado["tracks"]["items"]
 
+def _buscar_canciones_del_artista(nombre):
+    from comandos_voz import normalizar_intencion
+
+    # Spotify indexa a Anuel con su nombre artístico completo.
+    if normalizar_intencion(nombre) == "anuel":
+        nombre = "Anuel AA"
+    buscado = normalizar_intencion(nombre) or nombre.casefold()
+    consulta = 'artist:"' + nombre.replace('"', '') + '"'
+    return [pista for pista in _buscar_pistas(consulta) if any(
+        (normalizar_intencion(credito["name"]) or credito["name"].casefold()) == buscado
+        for credito in pista["artists"]
+    )]
+
+
+def _buscar_cancion(nombre):
+    canciones = _buscar_pistas(nombre)
     if not canciones:
         return None
-
-    print("\nResultados encontrados:")
-
-    for numero, cancion in enumerate(
-        canciones,
-        start=1
-    ):
-        artistas = ", ".join(
-            artista["name"]
-            for artista in cancion["artists"]
-        )
-
-        print(
-            numero,
-            "-",
-            cancion["name"],
-            "|",
-            artistas
-        )
 
     busqueda = nombre.lower().strip()
 
@@ -375,7 +401,11 @@ def obtener_cancion(nombre):
 
 def _obtener_dispositivo():
     dispositivos = spotify.devices()["devices"]
-    compatibles = [d for d in dispositivos if not d.get("is_restricted", False)]
+    compatibles = [d for d in dispositivos if d.get("id") and not d.get("is_restricted", False)]
+    equipo = os.environ.get("COMPUTERNAME", "").casefold()
+    for dispositivo in compatibles:
+        if equipo and (dispositivo.get("name") or "").casefold() == equipo:
+            return dispositivo
     for dispositivo in compatibles:
         if dispositivo.get("is_active"):
             return dispositivo
@@ -392,59 +422,85 @@ def obtener_dispositivo():
 
 def _informacion_actual(estado):
     cancion = estado["item"]
+    dispositivo = estado.get("device") or {}
     return {"exito": True, "titulo": cancion["name"],
             "artista": ", ".join(a["name"] for a in cancion["artists"]),
-            "reproduciendo": bool(estado.get("is_playing"))}
+            "reproduciendo": bool(estado.get("is_playing")),
+            "uri": (cancion.get("linked_from") or {}).get("uri") or cancion.get("uri"),
+            "dispositivo": dispositivo.get("name") or "",
+            "volumen": dispositivo.get("volume_percent")}
+
+
+def _esperar_reproduccion(condicion, dispositivo_id=None):
+    # El reproductor web puede aplicar una orden varios segundos después.
+    for espera in (0.5, 1, 2, 3, 4, 5):
+        time.sleep(espera)
+        estado = spotify.current_playback() or {}
+        actual = estado.get("item") or {}
+        destino = (estado.get("device") or {}).get("id")
+        if ((not dispositivo_id or not destino or destino == dispositivo_id)
+                and estado.get("is_playing") and actual and condicion(actual)):
+            return _informacion_actual(estado)
+    return None
 
 
 @_operacion_segura
-def reproducir_cancion(nombre):
-    cancion = _buscar_cancion(nombre)
-    if not cancion:
-        return _fallo("No encontré esa canción.")
-    estado = spotify.current_playback()
-    if estado and estado.get("is_playing") and estado.get("item"):
-        spotify.add_to_queue(cancion["uri"])
-        time.sleep(1)
-        spotify.next_track()
-        time.sleep(2)
+def reproducir_cancion(nombre, *, artista=False):
+    if artista:
+        canciones = _buscar_canciones_del_artista(nombre)
     else:
-        # Conservar la apertura por URI usada por EVA cuando no hay reproducción.
-        # Si falta la app local, la API aún puede controlar otro dispositivo.
+        cancion = _buscar_cancion(nombre)
+        canciones = [cancion] if cancion else []
+    if not canciones:
+        return _fallo("No encontré canciones de ese artista." if artista else "No encontré esa canción.")
+    dispositivo = _obtener_dispositivo()
+    if dispositivo is None:
+        # Abrir Spotify solo prepara el reproductor. La API inicia la canción.
         try:
-            os.startfile(cancion["uri"])
+            os.startfile("spotify:")
         except OSError:
             dispositivo = _obtener_dispositivo()
-            if not dispositivo:
-                return _fallo("No hay un dispositivo Spotify disponible ni pude abrir la aplicación.")
-            spotify.start_playback(device_id=dispositivo["id"], uris=[cancion["uri"]])
-        time.sleep(5)
-    estado_final = spotify.current_playback()
-    if (estado_final and estado_final.get("item")
-            and estado_final.get("is_playing")
-            and estado_final["item"].get("uri") == cancion["uri"]):
-        return _informacion_actual(estado_final)
-    return _fallo("Spotify recibió la canción, pero no pude confirmar la reproducción.")
+        else:
+            for espera in (0.5, 1, 2, 3):
+                time.sleep(espera)
+                dispositivo = _obtener_dispositivo()
+                if dispositivo is not None:
+                    break
+    if dispositivo is None:
+        return _fallo("Abre Spotify con la misma cuenta, reproduce algo una vez y vuelve a pedirme la canción.")
+
+    # Varias pistas del artista dejan una cola utilizable por el botón Siguiente.
+    cola = list(dict.fromkeys(cancion["uri"] for cancion in canciones))
+    spotify.start_playback(device_id=dispositivo["id"], uris=cola)
+    return _esperar_reproduccion(lambda actual: cola[0] in (
+        actual.get("uri"), (actual.get("linked_from") or {}).get("uri"),
+    ), dispositivo["id"]) or _fallo("Spotify aceptó la orden de reproducción. El reproductor podría tardar en empezar.")
 
 
 @_operacion_segura
 def pausar_musica():
     spotify.pause_playback()
+    return {"exito": True, "reproduciendo": False}
 
 
 @_operacion_segura
 def continuar_musica():
     spotify.start_playback()
+    return _esperar_reproduccion(lambda _: True)
 
 
 @_operacion_segura
 def siguiente_cancion():
+    previo = ((spotify.current_playback() or {}).get("item") or {}).get("uri")
     spotify.next_track()
+    return _esperar_reproduccion(lambda actual: actual.get("uri") != previo)
 
 
 @_operacion_segura
 def cancion_anterior():
+    previo = ((spotify.current_playback() or {}).get("item") or {}).get("uri")
     spotify.previous_track()
+    return _esperar_reproduccion(lambda actual: actual.get("uri") != previo)
 
 
 @_operacion_segura

@@ -8,13 +8,24 @@ import re
 import time
 
 from interfaz import InterfazEVA
+from eva_inteligencia.observacion import crear_observador
+from eva_inteligencia.fallback_lectura import crear_fallback
+from eva_inteligencia.fallback_recordatorios import crear_fallback_recordatorios
+from eva_inteligencia.propuestas_recordatorios import mensaje_propuesta, validar_propuesta
+from ordenes_compuestas import detectar_compuesta, titulo_literal
+from diagnostico_comandos import trazar_interaccion, marcar_ruta, ejecutar_accion
 from persistencia import configurar_avisos
 from preferencias import cargar_preferencias, guardar_preferencias as persistir_preferencias
 from metricas_voz import (
     marcar_fin_captura, medir_primera_respuesta, medir_etapa, medir_procesamiento,
     registrar_duracion, limpiar_captura,
 )
-from comandos_voz import preparar_comando, normalizar_intencion, es_consulta_hora, diagnosticar
+from comandos_voz import preparar_comando, normalizar_intencion, es_consulta_hora, es_consulta_fecha, diagnosticar
+from aclaraciones_comandos import (
+    SeguimientoAclaraciones, es_consulta_personal, preparar_recordatorio, aclaracion_musical,
+    CONTINUACION_MUSICAL, ELECCION_MUSICAL, artista_musical, pedido_musical,
+    PETICION_ALARMA, PETICION_RECORDATORIO, preparar_alarma,
+)
 from whisper_control import (
     ControlWhisper, FlujoCancelable, WhisperNoDisponible, USAR_GOOGLE_FALLBACK,
     configurar_captura,
@@ -26,21 +37,18 @@ from gemini_control import (
 from urllib.parse import quote
 from alarmas import (
     crear_alarma,
-    detener_alarma
+    iniciar_alarmas,
+    detener_alarma,
+    cerrar_alarmas
 )
 from recordatorios import (
     crear_recordatorio,
     iniciar_recordatorios,
     obtener_recordatorios_pendientes,
-    eliminar_todos_recordatorios
+    eliminar_todos_recordatorios,
+    cerrar_recordatorios
 )
-from tiempo_eva import (
-    interpretar_hora,
-    interpretar_en_minutos,
-    interpretar_fecha,
-    convertir_numero
-)
-from datetime import datetime, timedelta
+from datetime import datetime
 
 
 # ==================================================
@@ -88,7 +96,10 @@ bloqueo_voz = threading.Lock()
 def hablar(texto):
 
     medir_primera_respuesta()
-    print("EVA:", texto)
+    try:
+        print("EVA:", texto)
+    except (OSError, UnicodeError):
+        pass  # La consola es opcional; no debe impedir la voz ni la interfaz.
 
     interfaz.agregar_mensaje(
         "EVA",
@@ -130,9 +141,10 @@ def hablar(texto):
             try:
                 motor_voz.runAndWait()
             finally:
-                interfaz.finalizar_actividad("HABLANDO")
-
-            motor_voz.stop()
+                try:
+                    motor_voz.stop()
+                finally:
+                    interfaz.finalizar_actividad("HABLANDO")
 
     except Exception as error:
 
@@ -239,10 +251,19 @@ def guardar_preferencias(cambios, solo_si_vacios=False):
         return True
 
 
-preferencias = cargar_preferencias()
+# El lanzador Qt puede inyectar una vista de solo estados. El arranque normal
+# conserva Tkinter y todos sus servicios; no importa PySide6.
+_solo_estados = bool(getattr(globals().get("_interfaz_inyectada"), "solo_estados", False))
+preferencias = {} if _solo_estados else cargar_preferencias()
 
-interfaz = InterfazEVA()
-configurar_avisos(lambda mensaje: interfaz.agregar_mensaje("EVA", mensaje))
+interfaz = globals().get("_interfaz_inyectada")
+if interfaz is None:
+    interfaz = InterfazEVA()
+observador_inteligencia = None if _solo_estados else crear_observador()
+fallback_lectura = None if _solo_estados else crear_fallback()
+fallback_recordatorios = None if _solo_estados else crear_fallback_recordatorios()
+if not _solo_estados:
+    configurar_avisos(lambda mensaje: interfaz.agregar_mensaje("EVA", mensaje))
 whisper = ControlWhisper(
     informar=lambda texto: interfaz.agregar_mensaje("EVA", texto),
     actividad=lambda activa: (
@@ -250,23 +271,43 @@ whisper = ControlWhisper(
         else interfaz.finalizar_actividad("PREPARANDO")
     ),
 )
-interfaz.configurar_cierre(whisper.cerrar)
-interfaz.ventana.after(0, whisper.iniciar)
-interfaz.configurar_gemini(
-    consultar_estado_gemini, guardar_configuracion_gemini,
-    probar_conexion_gemini, desconectar_gemini,
-)
-threading.Thread(target=recargar_gemini, daemon=True).start()
-interfaz.configurar_spotify(
-    consultar_estado, guardar_configuracion, conectar_spotify, desconectar_spotify
-)
+def cerrar_servicios():
+    if _solo_estados:
+        whisper.cerrar()  # El controlador se construye, pero no carga el modelo.
+        return
+    # Señales no bloqueantes: no esperar a diálogos ni al almacén desde Tk.
+    cerrar_recordatorios()
+    cerrar_alarmas()
+    try:
+        observador_inteligencia.cerrar()
+    finally:
+        try:
+            fallback_lectura.cerrar()
+        finally:
+            try:
+                fallback_recordatorios.cerrar()
+            finally:
+                whisper.cerrar()
 
-# Spotify se comprueba sin bloquear la interfaz ni las demás funciones.
-threading.Thread(target=inicializar_spotify, daemon=True).start()
+
+interfaz.configurar_cierre(cerrar_servicios)
+if not _solo_estados:
+    interfaz.ventana.after(0, whisper.iniciar)
+    interfaz.configurar_gemini(
+        consultar_estado_gemini, guardar_configuracion_gemini,
+        probar_conexion_gemini, desconectar_gemini,
+    )
+    threading.Thread(target=recargar_gemini, daemon=True).start()
+    interfaz.configurar_spotify(
+        consultar_estado, guardar_configuracion, conectar_spotify, desconectar_spotify
+    )
+
+    # Spotify se comprueba sin bloquear la interfaz ni las demás funciones.
+    threading.Thread(target=inicializar_spotify, daemon=True).start()
 
 
 # Spotify será la aplicación favorita por defecto
-if preferencias.get(
+if not _solo_estados and preferencias.get(
     "aplicacion_favorita",
     ""
 ) == "":
@@ -279,10 +320,12 @@ if preferencias.get(
 # ==================================================
 
 def abrir_aplicacion(aplicacion):
+    abierta = False
 
     if aplicacion == "calculadora":
 
         subprocess.Popen("calc.exe")
+        abierta = True
 
         hablar(
             "Abriendo la calculadora."
@@ -292,6 +335,7 @@ def abrir_aplicacion(aplicacion):
     elif aplicacion == "bloc de notas":
 
         subprocess.Popen("notepad.exe")
+        abierta = True
 
         hablar(
             "Abriendo el bloc de notas."
@@ -301,6 +345,7 @@ def abrir_aplicacion(aplicacion):
     elif aplicacion == "paint":
 
         subprocess.Popen("mspaint.exe")
+        abierta = True
 
         hablar(
             "Abriendo Paint."
@@ -310,6 +355,7 @@ def abrir_aplicacion(aplicacion):
     elif aplicacion == "explorador":
 
         subprocess.Popen("explorer.exe")
+        abierta = True
 
         hablar(
             "Abriendo el explorador de archivos."
@@ -333,6 +379,7 @@ def abrir_aplicacion(aplicacion):
             subprocess.Popen(
                 ruta_chrome
             )
+            abierta = True
 
             hablar(
                 "Abriendo Google Chrome."
@@ -345,6 +392,7 @@ def abrir_aplicacion(aplicacion):
             subprocess.Popen(
                 ruta_chrome_2
             )
+            abierta = True
 
             hablar(
                 "Abriendo Google Chrome."
@@ -362,6 +410,7 @@ def abrir_aplicacion(aplicacion):
         try:
 
             os.startfile("spotify:")
+            abierta = True
 
             hablar(
                 "Abriendo Spotify."
@@ -380,6 +429,7 @@ def abrir_aplicacion(aplicacion):
             f"No sé cómo abrir "
             f"{aplicacion}."
         )
+    return abierta
 
 
 # ==================================================
@@ -521,19 +571,206 @@ def buscar_internet(busqueda):
 
 # El procesador consulta esta tabla antes de evaluar cualquier comando.
 respuestas_broma = {}
+seguimiento_comandos = SeguimientoAclaraciones()
 
 
+def guardar_recordatorio_validado(datos):
+    guardado = ejecutar_accion("crear_recordatorio", crear_recordatorio, datos['texto'], datos['fecha'], datos['hora'], datos['minuto'])
+    if not guardado:
+        hablar("No pude guardar el recordatorio. Revisa el aviso de almacenamiento.")
+        return True
+    hablar(f"De acuerdo. Te recordaré {datos['texto']} el {datos['fecha']} "
+           f"a las {datos['hora']:02d}:{datos['minuto']:02d}.")
+    return True
+
+
+def guardar_alarma_validada(momento):
+    diagnosticar("intencion", "crear_alarma")
+    try:
+        creada = ejecutar_accion("crear_alarma", crear_alarma,
+                                 momento.hour, momento.minute, avisar_alarma, momento=momento)
+    except (ValueError, OverflowError, OSError):
+        creada = False
+    if creada:
+        hablar(f"Alarma programada para el {momento:%d/%m/%Y} a las {momento:%H:%M}, hora local.")
+    else:
+        hablar("No pude guardar la alarma. Revisa la fecha y hora y el aviso de almacenamiento.")
+    return True
+
+
+def mostrar_reproductor_spotify(resultado):
+    mostrar = getattr(interfaz, "mostrar_reproductor_spotify", None)
+    if mostrar and resultado["exito"] and "reproduciendo" in resultado:
+        mostrar(resultado)
+
+
+def reproducir_busqueda_musical(busqueda, *, artista=False, turno=None):
+    # Mismo ejecutor tradicional, compartido con la respuesta a una aclaración.
+    if turno is not None:
+        seguimiento_comandos.recordar_spotify(busqueda, artista, turno)
+    if not spotify_disponible():
+        hablar("Spotify no está configurado en este equipo.")
+        return True
+    opciones = {"artista": True} if artista else {}
+    resultado = ejecutar_accion("reproducir_cancion", reproducir_cancion, busqueda, **opciones)
+    if resultado["exito"]:
+        if turno is not None:
+            seguimiento_comandos.recordar_spotify(busqueda, artista, turno, resultado.get("uri"))
+        mostrar_reproductor_spotify(resultado)
+        dispositivo = resultado.get("dispositivo")
+        destino = f" en {dispositivo}" if dispositivo else ""
+        aviso = " El volumen de Spotify está en cero." if resultado.get("volumen") == 0 else ""
+        hablar(f"Reproduciendo {resultado['titulo']} de {resultado['artista']}{destino}.{aviso}")
+    else:
+        hablar(resultado["mensaje"])
+    return True
+
+
+def seguir_reproduccion_spotify(datos, turno):
+    consulta = datos["consulta"]
+    artista = datos["artista"]
+    if detectar_compuesta("reproduce música de " + consulta):
+        hablar("Indica un solo artista o canción.")
+        return True
+    if datos["uri"] and (datos["revisar_audio"] or datos.get("conservar_reproduccion")):
+        actual = ejecutar_accion("obtener_cancion_actual", obtener_cancion_actual)
+        if actual["exito"] and actual["reproduciendo"] and actual.get("uri") == datos["uri"]:
+            seguimiento_comandos.recordar_spotify(consulta, artista, turno, datos["uri"])
+            mostrar_reproductor_spotify(actual)
+            destino = actual.get("dispositivo") or "el reproductor activo"
+            aviso = ""
+            if actual.get("volumen") == 0:
+                aviso = " El volumen de Spotify está en cero."
+            elif datos["revisar_audio"]:
+                aviso = " Revisa que el reproductor esté abierto en esta PC y que su salida de audio esté habilitada."
+            hablar(f"Spotify indica que {actual['titulo']} está sonando en {destino}.{aviso}")
+            return True
+    return reproducir_busqueda_musical(consulta, artista=artista, turno=turno)
+
+
+def responder_hora_actual():
+    ahora = datetime.now()
+    hablar(f"Son las {ahora.strftime('%H:%M')}.")
+    return True
+
+
+def responder_fecha_actual():
+    ahora = datetime.now()
+    dias = ['lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado', 'domingo']
+    meses = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto',
+             'septiembre', 'octubre', 'noviembre', 'diciembre']
+    hablar(f"Hoy es {dias[ahora.weekday()]} {ahora.day} de {meses[ahora.month - 1]} de {ahora.year}.")
+    return True
+
+
+def responder_funciones_disponibles():
+    hablar("Puedo consultar la hora y la fecha, abrir y cerrar aplicaciones compatibles, "
+           "gestionar alarmas y recordatorios y controlar música en Spotify cuando esté configurado. "
+           "También puedo responder preguntas con Gemini si está habilitado.")
+    return True
+
+
+def atender_consulta_local(texto):
+    # Sólo se llama cuando ninguna rama tradicional atendió el comando.
+    if getattr(fallback_lectura, 'activado', False) is True:
+        marcar_ruta('fallback', fallback=True)
+    try:
+        intencion = fallback_lectura.consultar(texto, tradicional_reconocido=False)
+    except Exception:
+        return False
+    ejecutores = {'consultar_hora': responder_hora_actual,
+                  'consultar_fecha': responder_fecha_actual,
+                  'ayuda': responder_funciones_disponibles}
+    ejecutor = ejecutores.get(intencion) if isinstance(intencion, str) else None
+    if ejecutor is None:
+        return False
+    diagnosticar("intencion", "fallback_lectura:" + intencion)
+    marcar_ruta('fallback', intenciones=(intencion,))
+    ejecutar_accion(intencion, ejecutor)
+    return True  # No llamar a Gemini ni emitir una segunda respuesta.
+
+
+def proponer_recordatorio_local(texto, turno):
+    if not fallback_recordatorios.activado:
+        return False
+    marcar_ruta('fallback_recordatorios', fallback=True)
+    try:
+        propuesta = fallback_recordatorios.consultar(texto, tradicional_reconocido=False)
+        if propuesta is None:
+            return False
+        if not seguimiento_comandos.guardar(propuesta, turno):
+            hablar('Llegó otra instrucción. Repite el recordatorio completo para revisarlo.')
+            return True
+        marcar_ruta(propuesta['estado'], intenciones=('crear_recordatorio',))
+        hablar(mensaje_propuesta(propuesta))
+        return True
+    except Exception:
+        seguimiento_comandos.descartar(turno)
+        hablar('No pude preparar una propuesta segura. No se guardó ningún recordatorio.')
+        return True
+
+
+@trazar_interaccion
 def procesar_comando(comando):
     pregunta_original = comando.strip()
     comando = preparar_comando(comando)
     comando_normalizado = normalizar_intencion(comando)
     comando_limpio = comando
+    compuesta = detectar_compuesta(comando)
+    if compuesta:
+        marcar_ruta('rechazo_compuesta', intenciones=compuesta['intenciones'], motivo=compuesta['motivo'])
+        hablar(compuesta['motivo'])
+        return True
+    marcar_ruta('tradicional')
+    turno, aclarada = seguimiento_comandos.recibir(comando, datetime.now())
 
     if comando_limpio in respuestas_broma:
         diagnosticar("intencion", "respuesta_personalizada")
         hablar(respuestas_broma[comando_limpio])
         return
 
+    if aclarada is not None:
+        marcar_ruta('aclaracion')
+        if 'estado' in aclarada:
+            marcar_ruta(aclarada['estado'], intenciones=('crear_recordatorio',))
+        if aclarada['tipo'] == 'recordatorio_confirmado':
+            if not fallback_recordatorios.acepta_confirmaciones:
+                marcar_ruta('cancelado')
+                hablar('La creación inteligente está desactivada o cerrada. No se guardó el recordatorio.')
+                return True
+            try:
+                datos = validar_propuesta(aclarada['parametros'], datetime.now())
+                return guardar_recordatorio_validado(datos)
+            except Exception:
+                hablar('No pude confirmar el guardado. Revisa los recordatorios antes de volver a intentarlo.')
+                return True
+        if aclarada['tipo'] == 'recordatorio':
+            diagnosticar("intencion", "crear_recordatorio")
+            return guardar_recordatorio_validado(aclarada['parametros'])
+        if aclarada['tipo'] == 'alarma':
+            return guardar_alarma_validada(aclarada['momento'])
+        if aclarada['tipo'] == 'musica':
+            return reproducir_busqueda_musical(aclarada['consulta'], turno=turno)
+        if aclarada['tipo'] == 'spotify_seguimiento':
+            return seguir_reproduccion_spotify(aclarada, turno)
+        hablar(aclarada['mensaje'])
+        return True
+
+    titulo = titulo_literal(comando, exigir_peticion=True)
+    if titulo is not None:
+        return reproducir_busqueda_musical(titulo, turno=turno)
+
+    # Las respuestas pendientes se atienden antes; los títulos literales no son
+    # negaciones de una orden. Una negación inicial nunca autoriza efectos.
+    if re.match(r"^(?:por favor )?(?:no|nunca|jamas|tampoco|ni)\b", comando_normalizado):
+        marcar_ruta('rechazo_contexto', motivo='Petición negativa; no autoriza acciones.')
+        hablar('La instrucción contiene una negación. Indica qué deseas hacer; no ejecuté ninguna acción.')
+        return True
+
+    if es_consulta_personal(comando):
+        marcar_ruta('rechazo_contexto', motivo='Fecha u hora de un evento personal desconocido.')
+        hablar("No conozco la fecha ni la hora de ese evento personal. No voy a suponerlas.")
+        return True
 
     # ==================================================
     # HORA
@@ -542,15 +779,7 @@ def procesar_comando(comando):
     if es_consulta_hora(comando_normalizado):
         diagnosticar("intencion", "hora_local")
 
-        ahora = datetime.now()
-
-        hora_actual = ahora.strftime(
-            "%H:%M"
-        )
-
-        hablar(
-            f"Son las {hora_actual}."
-        )
+        ejecutar_accion("responder_hora_actual", responder_hora_actual)
 
         return
 
@@ -559,7 +788,10 @@ def procesar_comando(comando):
     # SALUDOS
     # ==================================================
 
-    if "hola" in comando:
+    if re.fullmatch(r"(?:quien eres|que puedes hacer(?: por mi)?|cuales son tus funciones)", comando_normalizado):
+        return responder_funciones_disponibles()
+
+    if re.match(r"^hola\b", comando_normalizado):
 
         nombre = preferencias.get(
             "nombre_usuario",
@@ -625,7 +857,7 @@ def procesar_comando(comando):
     ):
         diagnosticar("intencion", "abrir_aplicacion")
 
-        abrir_aplicacion(
+        ejecutar_accion("abrir_aplicacion", abrir_aplicacion,
             "calculadora"
         )
 
@@ -635,7 +867,7 @@ def procesar_comando(comando):
         or "abrir bloc de notas" in comando
     ):
 
-        abrir_aplicacion(
+        ejecutar_accion("abrir_aplicacion", abrir_aplicacion,
             "bloc de notas"
         )
 
@@ -645,7 +877,7 @@ def procesar_comando(comando):
         or "abrir paint" in comando
     ):
 
-        abrir_aplicacion(
+        ejecutar_accion("abrir_aplicacion", abrir_aplicacion,
             "paint"
         )
 
@@ -655,7 +887,7 @@ def procesar_comando(comando):
         or "abrir explorador" in comando
     ):
 
-        abrir_aplicacion(
+        ejecutar_accion("abrir_aplicacion", abrir_aplicacion,
             "explorador"
         )
 
@@ -666,7 +898,7 @@ def procesar_comando(comando):
         or "abre google chrome" in comando
     ):
 
-        abrir_aplicacion(
+        ejecutar_accion("abrir_aplicacion", abrir_aplicacion,
             "chrome"
         )
 
@@ -676,7 +908,7 @@ def procesar_comando(comando):
         or "abrir spotify" in comando
     ):
 
-        abrir_aplicacion(
+        ejecutar_accion("abrir_aplicacion", abrir_aplicacion,
             "spotify"
         )
 
@@ -704,7 +936,7 @@ def procesar_comando(comando):
                 f"es {aplicacion}."
             )
 
-            abrir_aplicacion(
+            ejecutar_accion("abrir_aplicacion", abrir_aplicacion,
                 aplicacion
             )
 
@@ -726,7 +958,7 @@ def procesar_comando(comando):
     ):
         diagnosticar("intencion", "cerrar_aplicacion")
 
-        cerrar_aplicacion(
+        ejecutar_accion("cerrar_aplicacion", cerrar_aplicacion,
             "calculadora"
         )
 
@@ -736,7 +968,7 @@ def procesar_comando(comando):
         or "cerrar bloc de notas" in comando
     ):
 
-        cerrar_aplicacion(
+        ejecutar_accion("cerrar_aplicacion", cerrar_aplicacion,
             "bloc de notas"
         )
 
@@ -746,7 +978,7 @@ def procesar_comando(comando):
         or "cerrar paint" in comando
     ):
 
-        cerrar_aplicacion(
+        ejecutar_accion("cerrar_aplicacion", cerrar_aplicacion,
             "paint"
         )
 
@@ -757,7 +989,7 @@ def procesar_comando(comando):
         or "cierra google chrome" in comando
     ):
 
-        cerrar_aplicacion(
+        ejecutar_accion("cerrar_aplicacion", cerrar_aplicacion,
             "chrome"
         )
 
@@ -767,7 +999,7 @@ def procesar_comando(comando):
         or "cerrar spotify" in comando
     ):
 
-        cerrar_aplicacion(
+        ejecutar_accion("cerrar_aplicacion", cerrar_aplicacion,
             "spotify"
         )
 
@@ -783,7 +1015,7 @@ def procesar_comando(comando):
             ""
         ).strip()
 
-        if not guardar_preferencias({"nombre_usuario": nombre}):
+        if not ejecutar_accion("guardar_preferencias", guardar_preferencias, {"nombre_usuario": nombre}):
             hablar("No pude guardar tu nombre. Revisa el aviso de almacenamiento.")
             return True
 
@@ -836,7 +1068,7 @@ def procesar_comando(comando):
             ""
         ).strip()
 
-        if not guardar_preferencias({"aplicacion_favorita": aplicacion}):
+        if not ejecutar_accion("guardar_preferencias", guardar_preferencias, {"aplicacion_favorita": aplicacion}):
             hablar("No pude guardar tu aplicación favorita. Revisa el aviso de almacenamiento.")
             return True
 
@@ -901,7 +1133,7 @@ def procesar_comando(comando):
 
         busqueda = busqueda.strip()
 
-        buscar_internet(
+        ejecutar_accion("buscar_internet", buscar_internet,
             busqueda
         )
 
@@ -911,16 +1143,12 @@ def procesar_comando(comando):
     # ELIMINAR TODOS LOS RECORDATORIOS
     # ==================================================
 
-    elif (
-        "elimina todos los recordatorios" in comando
-        or "eliminar todos los recordatorios" in comando
-        or "borra todos los recordatorios" in comando
-        or "borrar todos los recordatorios" in comando
-        or "borra todos mis recordatorios" in comando
-        or "elimina todos mis recordatorios" in comando
+    elif re.fullmatch(
+        r"(?:por favor )?(?:elimina|eliminar|borra|borrar) todos (?:los|mis) recordatorios(?: por favor)?",
+        comando_normalizado,
     ):
 
-        resultado = eliminar_todos_recordatorios()
+        resultado = ejecutar_accion("eliminar_todos_recordatorios", eliminar_todos_recordatorios)
 
         if resultado:
             hablar(
@@ -945,7 +1173,7 @@ def procesar_comando(comando):
         or "dime mis recordatorios" in comando
     ):
 
-        pendientes = obtener_recordatorios_pendientes()
+        pendientes = ejecutar_accion("obtener_recordatorios_pendientes", obtener_recordatorios_pendientes)
 
         if pendientes is None:
             hablar("No pude leer tus recordatorios. Revisa el aviso de almacenamiento.")
@@ -983,251 +1211,16 @@ def procesar_comando(comando):
     # CREAR RECORDATORIOS
     # ==================================================
 
-    elif (
-        comando_normalizado.startswith(("recuerdame ", "recordame ", "recuerda me "))
-    ):
+    elif PETICION_RECORDATORIO.match(comando):
         diagnosticar("intencion", "crear_recordatorio")
-        # Conservar el contenido original, incluyendo tildes y horas con ':'.
-        contenido = re.sub(r"^rec(?:u[eé]rdame|[oó]rdame|uerda\s+me)\b[\s,;:]*",
-                           "", comando).strip()
-
-        # ==============================================
-        # RECORDATORIO EN / DENTRO DE X MINUTOS U HORAS
-        # ==============================================
-
-        if (
-            (
-                " en " in contenido
-                or "dentro de " in contenido
-            )
-            and (
-                "minuto" in contenido
-                or "hora" in contenido
-            )
-        ):
-
-            momento = interpretar_en_minutos(
-                contenido
-            )
-
-            if momento is None:
-
-                hablar(
-                    "No pude entender cuándo "
-                    "quieres el recordatorio."
-                )
-
-            else:
-
-                hora, minuto = momento
-
-                # Separar actividad del tiempo
-
-                if "dentro de " in contenido:
-
-                    texto = contenido.split(
-                        "dentro de ",
-                        1
-                    )[0].strip()
-
-                else:
-
-                    texto = contenido.split(
-                        " en ",
-                        1
-                    )[0].strip()
-
-                # Obtener cantidad y unidad
-
-                coincidencia = re.search(
-                    r"(?:en|dentro de)\s+"
-                    r"(\d+|[a-záéíóú]+)\s+"
-                    r"(minuto|minutos|hora|horas)",
-                    contenido
-                )
-
-                if coincidencia is None:
-
-                    hablar(
-                        "No pude entender la cantidad "
-                        "de tiempo."
-                    )
-
-                else:
-
-                    cantidad_texto = coincidencia.group(1)
-                    unidad = coincidencia.group(2)
-
-                    if cantidad_texto.isdigit():
-
-                        cantidad = int(
-                            cantidad_texto
-                        )
-
-                    else:
-
-                        cantidad = convertir_numero(
-                            cantidad_texto
-                        )
-
-                    if cantidad is None:
-
-                        hablar(
-                            "No pude entender la cantidad "
-                            "de tiempo."
-                        )
-
-                    else:
-
-                        # Convertir horas a minutos
-
-                        if unidad in (
-                            "hora",
-                            "horas"
-                        ):
-
-                            minutos_relativos = (
-                                cantidad * 60
-                            )
-
-                        else:
-
-                            minutos_relativos = cantidad
-
-                        # Calcular fecha
-
-                        ahora = datetime.now()
-
-                        fecha_hora = ahora + timedelta(
-                            minutes=minutos_relativos
-                        )
-
-                        fecha = fecha_hora.strftime(
-                            "%Y-%m-%d"
-                        )
-
-                        # Guardar recordatorio
-
-                        guardado = crear_recordatorio(
-                            texto,
-                            fecha,
-                            hora,
-                            minuto
-                        )
-                        if not guardado:
-                            hablar("No pude guardar el recordatorio. Revisa el aviso de almacenamiento.")
-                            return True
-
-                        # Crear respuesta natural
-
-                        if unidad in (
-                            "hora",
-                            "horas"
-                        ):
-
-                            if cantidad == 1:
-                                tiempo_respuesta = "una hora"
-                            else:
-                                tiempo_respuesta = (
-                                    f"{cantidad} horas"
-                                )
-
-                        else:
-
-                            if cantidad == 1:
-                                tiempo_respuesta = "un minuto"
-                            else:
-                                tiempo_respuesta = (
-                                    f"{cantidad} minutos"
-                                )
-
-                        hablar(
-                            f"De acuerdo. "
-                            f"Te recordaré {texto} "
-                            f"dentro de {tiempo_respuesta}."
-                        )
-
-        # ==============================================
-        # RECORDATORIO A UNA HORA ESPECÍFICA
-        # ==============================================
-
-        elif " a las " in contenido:
-
-            texto, hora_texto = contenido.rsplit(
-                " a las ",
-                1
-            )
-
-            momento = interpretar_hora(
-                hora_texto
-            )
-
-            if momento is None:
-
-                hablar(
-                    "No pude entender la hora."
-                )
-
-            else:
-
-                hora, minuto = momento
-
-                fecha = interpretar_fecha(
-                    contenido
-                )
-
-                # Quitar fecha del texto
-
-                palabras_fecha = [
-                    "hoy",
-                    "mañana",
-                    "el lunes",
-                    "el martes",
-                    "el miércoles",
-                    "el miercoles",
-                    "el jueves",
-                    "el viernes",
-                    "el sábado",
-                    "el sabado",
-                    "el domingo"
-                ]
-
-                for palabra in palabras_fecha:
-
-                    texto = texto.replace(
-                        palabra,
-                        ""
-                    )
-
-                texto = texto.strip()
-
-                guardado = crear_recordatorio(
-                    texto,
-                    fecha,
-                    hora,
-                    minuto
-                )
-                if not guardado:
-                    hablar("No pude guardar el recordatorio. Revisa el aviso de almacenamiento.")
-                    return True
-
-                hablar(
-                    f"De acuerdo. "
-                    f"Te recordaré {texto} "
-                    f"a las "
-                    f"{hora:02d}:{minuto:02d}."
-                )
-
-        # ==============================================
-        # NO SE ENTENDIÓ EL TIEMPO
-        # ==============================================
-
-        else:
-
-            hablar(
-                "Entendí lo que quieres recordar, "
-                "pero necesito que me indiques cuándo."
-            )
+        revision = preparar_recordatorio(comando, datetime.now())
+        if revision['estado'] == 'propuesta':
+            return guardar_recordatorio_validado(revision['parametros'])
+        if revision.get('pendiente') and not seguimiento_comandos.guardar(revision['pendiente'], turno):
+            hablar("Llegó otra instrucción. Repite qué quieres que te recuerde.")
+            return True
+        hablar(revision['pregunta'])
+        return True
 
 
     # DETENER ALARMA
@@ -1245,7 +1238,7 @@ def procesar_comando(comando):
     ):
         diagnosticar("intencion", "detener_alarma")
 
-        resultado = detener_alarma()
+        resultado = ejecutar_accion("detener_alarma", detener_alarma)
 
         if resultado:
 
@@ -1266,180 +1259,15 @@ def procesar_comando(comando):
     # ==================================================
 
 
-    elif (
-    "alarma" in comando_normalizado
-    or comando_normalizado.startswith("despiertame ")
-    ):
-        diagnosticar("intencion", "crear_alarma")
-
-        hora_texto = comando
-
-        # ----------------------------------------------
-        # Quitar solamente la orden de crear alarma
-        # ----------------------------------------------
-
-        frases_alarma = [
-            "pon una alarma",
-            "pon alarma",
-            "poner una alarma",
-            "crea una alarma",
-            "crear una alarma",
-            "programa una alarma",
-            "programar una alarma",
-            "despiértame",
-            "despiertame",
-            "alarma"
-        ]
-
-        for frase in frases_alarma:
-
-            if hora_texto.startswith(frase):
-
-                hora_texto = hora_texto.replace(
-                    frase,
-                    "",
-                    1
-                ).strip()
-
-                break
-
-        # ----------------------------------------------
-        # Quitar "a las" o "para las"
-        # SIN quitar "de la tarde", "de la noche", etc.
-        # ----------------------------------------------
-
-        if hora_texto.startswith("para las "):
-
-            hora_texto = hora_texto.replace(
-                "para las ",
-                "",
-                1
-            ).strip()
-
-        elif hora_texto.startswith("a las "):
-
-            hora_texto = hora_texto.replace(
-                "a las ",
-                "",
-                1
-            ).strip()
-
-        print(
-            "Hora que EVA interpretará:",
-            hora_texto
-        )
-
-        # ==================================================
-        # ALARMA RELATIVA
-        # EN / DENTRO DE X MINUTOS U HORAS
-        # ==================================================
-
-        if (
-            (
-                " en " in comando
-                or "dentro de " in comando
-            )
-            and (
-                "minuto" in comando
-                or "hora" in comando
-            )
-        ):
-
-            momento = interpretar_en_minutos(
-                comando
-            )
-
-            if momento is None:
-
-                hablar(
-                    "No pude entender dentro "
-                    "de cuánto tiempo quieres "
-                    "la alarma."
-                )
-
-            else:
-
-                hora, minuto = momento
-
-                crear_alarma(
-                    hora,
-                    minuto,
-                    hablar
-                )
-
-                hablar(
-                    f"De acuerdo. "
-                    f"Alarma programada para "
-                    f"las {hora:02d}:{minuto:02d}."
-                )
-
-
-        # ==================================================
-        # ALARMA A UNA HORA ESPECÍFICA
-        # ==================================================
-
-        else:
-
-            momento = interpretar_hora(
-                hora_texto
-            )
-
-            if momento is None:
-
-                hablar(
-                    "No pude entender "
-                    "la hora de la alarma."
-                )
-
-            else:
-
-                hora, minuto = momento
-
-                crear_alarma(
-                    hora,
-                    minuto,
-                    hablar
-                )
-
-                # ------------------------------------------
-                # Respuesta natural
-                # ------------------------------------------
-
-                if "de la mañana" in hora_texto:
-
-                    periodo = "de la mañana"
-
-                elif "de la tarde" in hora_texto:
-
-                    periodo = "de la tarde"
-
-                elif "de la noche" in hora_texto:
-
-                    periodo = "de la noche"
-
-                else:
-
-                    periodo = ""
-
-                if periodo:
-
-                    hora_respuesta = hora
-
-                    if hora_respuesta > 12:
-                        hora_respuesta -= 12
-
-                    hablar(
-                        f"Alarma programada para las "
-                        f"{hora_respuesta}:{minuto:02d} "
-                        f"{periodo}."
-                    )
-
-                else:
-
-                    hablar(
-                        f"Alarma programada para las "
-                        f"{hora:02d}:{minuto:02d}."
-                    )
+    elif PETICION_ALARMA.match(comando_normalizado):
+        revision = preparar_alarma(comando, datetime.now())
+        if 'momento' in revision:
+            return guardar_alarma_validada(revision['momento'])
+        if revision.get('pendiente') and not seguimiento_comandos.guardar(revision['pendiente'], turno):
+            hablar("Llegó otra instrucción. Repite la hora de la alarma.")
+            return True
+        hablar(revision['pregunta'])
+        return True
 
 
     # ==================================================
@@ -1483,7 +1311,7 @@ def procesar_comando(comando):
 
         else:
 
-            if not guardar_preferencias({"musica_favorita": cancion}):
+            if not ejecutar_accion("guardar_preferencias", guardar_preferencias, {"musica_favorita": cancion}):
                 hablar("No pude guardar tu canción favorita. Revisa el aviso de almacenamiento.")
                 return True
 
@@ -1553,139 +1381,38 @@ def procesar_comando(comando):
             )
 
         else:
-
-            if not spotify_disponible():
-                hablar("Spotify no está configurado en este equipo.")
-                return True
-
-            hablar(
-                f"Buscando tu canción favorita, "
-                f"{cancion}, en Spotify."
-            )
-
             try:
-
-                resultado = reproducir_cancion(
-                    cancion
-                )
-
-                if resultado["exito"]:
-
-                    hablar(
-                        f"Reproduciendo "
-                        f"{resultado['titulo']} "
-                        f"de {resultado['artista']}."
-                    )
-
-                else:
-
-                    hablar(
-                        resultado["mensaje"]
-                    )
-
-            except Exception as error:
-
-                # No mostrar datos internos de errores de Spotify.
-
-                hablar(
-                    "No pude reproducir "
-                    "tu canción favorita."
-                )
+                return reproducir_busqueda_musical(cancion, turno=turno)
+            except Exception:
+                hablar("No pude reproducir tu canción favorita.")
 
 
     # ==================================================
     # REPRODUCIR CUALQUIER CANCIÓN
     # ==================================================
 
-    elif (
-        comando.startswith("reproduce ")
-        or comando.startswith("reproducir ")
-        or comando.startswith("pon ")
-        or comando.startswith("ponme ")
-        or comando.startswith("quiero escuchar ")
-        or comando.startswith("quiero oír ")
-        or comando.startswith("quiero oir ")
-        or comando.startswith("escuchar ")
-    ):
-
-        busqueda = comando
-
-        frases_inicio = [
-            "reproduce ",
-            "reproducir ",
-            "pon ",
-            "ponme ",
-            "quiero escuchar ",
-            "quiero oír ",
-            "quiero oir ",
-            "escuchar "
-        ]
-
-        for frase in frases_inicio:
-
-            if busqueda.startswith(frase):
-
-                busqueda = busqueda.replace(
-                    frase,
-                    "",
-                    1
-                ).strip()
-
-                break
-
-        frases_extra = [
-            "la canción ",
-            "la cancion ",
-            "la música ",
-            "la musica "
-        ]
-
-        for frase in frases_extra:
-
-            if busqueda.startswith(frase):
-
-                busqueda = busqueda.replace(
-                    frase,
-                    "",
-                    1
-                ).strip()
-
-        if busqueda == "":
-
-            hablar(
-                "No entendí qué canción "
-                "quieres escuchar."
-            )
-
-        else:
-
-            if not spotify_disponible():
-                hablar("Spotify no está configurado en este equipo.")
+    elif (pedido := pedido_musical(comando)) is not None:
+        pregunta = aclaracion_musical("reproduce " + pedido)
+        if not pedido or re.fullmatch(r"(?:spotify|(?:la )?m[uú]sica de(?: spotify)?|canciones de)", pedido):
+            pregunta = "¿Qué canción o artista quieres escuchar en Spotify?"
+        if pregunta:
+            if not seguimiento_comandos.guardar({'tipo': 'musica'}, turno):
+                hablar("Llegó otra instrucción. Repite qué canción quieres escuchar.")
                 return True
+            hablar(pregunta)
+            return True
 
-            hablar(
-                f"Buscando {busqueda} "
-                f"en Spotify."
-            )
+        if titulo := titulo_literal("reproduce " + pedido, exigir_peticion=True):
+            return reproducir_busqueda_musical(titulo, turno=turno)
+        if nombre := artista_musical(pedido):
+            return reproducir_busqueda_musical(nombre, artista=True, turno=turno)
+        busqueda = re.sub(r"^(?:la\s+)?canci[oó]n\s+|^la\s+m[uú]sica\s+", "", pedido)
+        return reproducir_busqueda_musical(busqueda, turno=turno)
 
-            resultado = reproducir_cancion(
-                busqueda
-            )
-
-            if resultado["exito"]:
-
-                hablar(
-                    f"Reproduciendo "
-                    f"{resultado['titulo']} "
-                    f"de {resultado['artista']}."
-                )
-
-            else:
-
-                hablar(
-                    resultado["mensaje"]
-                )
-
+    elif (ELECCION_MUSICAL.fullmatch(comando_normalizado)
+          or CONTINUACION_MUSICAL.fullmatch(comando_normalizado)):
+        hablar("Pídeme una canción o un artista para reproducir en Spotify.")
+        return True
 
 
     # ==================================================
@@ -1701,7 +1428,7 @@ def procesar_comando(comando):
         or "que estoy escuchando" in comando
     ):
 
-        resultado = obtener_cancion_actual()
+        resultado = ejecutar_accion("obtener_cancion_actual", obtener_cancion_actual)
 
         if resultado["exito"]:
 
@@ -1733,61 +1460,44 @@ def procesar_comando(comando):
     # SPOTIFY - PAUSAR
     # ==================================================
 
-    elif (
-        "pausa la música" in comando
-        or "pausa la musica" in comando
-        or "pausar música" in comando
-        or "pausar musica" in comando
-        or "pausar cancion" in comando
-        or "pausa la cancion" in comando
-        or "pausa la canción" in comando
-    ):
+    elif re.fullmatch(r"(?:por favor )?(?:pausa|pausar) (?:(?:la )?(?:musica|cancion)|spotify)(?: por favor)?",
+                      comando_normalizado):
 
-        resultado = pausar_musica()
+        resultado = ejecutar_accion("pausar_musica", pausar_musica)
+        mostrar_reproductor_spotify(resultado)
         hablar("Música pausada." if resultado["exito"] else resultado["mensaje"])
 
     # ==================================================
     # SPOTIFY - CONTINUAR
     # ==================================================
 
-    elif (
-        "continúa la música" in comando
-        or "continua la musica" in comando
-        or "reanuda la música" in comando
-        or "reanuda la musica" in comando
-        or "continúa reproduciendo" in comando
-        or "continua reproduciendo" in comando
-    ):
+    elif re.fullmatch(r"(?:por favor )?(?:(?:continua|reanuda) (?:(?:la )?musica|spotify)|continua reproduciendo)(?: por favor)?",
+                      comando_normalizado):
 
-        resultado = continuar_musica()
+        resultado = ejecutar_accion("continuar_musica", continuar_musica)
+        mostrar_reproductor_spotify(resultado)
         hablar("Continuando la reproducción." if resultado["exito"] else resultado["mensaje"])
 
     # ==================================================
     # SPOTIFY - SIGUIENTE CANCIÓN
     # ==================================================
 
-    elif (
-        "siguiente canción" in comando
-        or "siguiente cancion" in comando
-        or "siguiente música" in comando
-        or "siguiente musica" in comando
-    ):
+    elif re.fullmatch(r"(?:por favor )?siguiente (?:cancion|musica)(?: por favor)?",
+                      comando_normalizado):
 
-        resultado = siguiente_cancion()
+        resultado = ejecutar_accion("siguiente_cancion", siguiente_cancion)
+        mostrar_reproductor_spotify(resultado)
         hablar("Siguiente canción." if resultado["exito"] else resultado["mensaje"])
 
     # ==================================================
     # SPOTIFY - CANCIÓN ANTERIOR
     # ==================================================
 
-    elif (
-        "canción anterior" in comando
-        or "cancion anterior" in comando
-        or "música anterior" in comando
-        or "musica anterior" in comando
-    ):
+    elif re.fullmatch(r"(?:por favor )?(?:cancion|musica) anterior(?: por favor)?",
+                      comando_normalizado):
 
-        resultado = cancion_anterior()
+        resultado = ejecutar_accion("cancion_anterior", cancion_anterior)
+        mostrar_reproductor_spotify(resultado)
         hablar("Volviendo a la canción anterior." if resultado["exito"] else resultado["mensaje"])
 
     # ==================================================
@@ -1827,7 +1537,7 @@ def procesar_comando(comando):
 
                 else:
 
-                    resultado = cambiar_volumen(
+                    resultado = ejecutar_accion("cambiar_volumen", cambiar_volumen,
                         volumen
                     )
 
@@ -1852,89 +1562,11 @@ def procesar_comando(comando):
 
 
     # ==================================================
-    # ELIMINAR TODOS LOS RECORDATORIOS
-    # ==================================================
-
-    elif (
-        "elimina todos los recordatorios" in comando
-        or "eliminar todos los recordatorios" in comando
-        or "borra todos los recordatorios" in comando
-        or "borrar todos los recordatorios" in comando
-        or "borra todos mis recordatorios" in comando
-        or "elimina todos mis recordatorios" in comando
-    ):
-
-        resultado = eliminar_todos_recordatorios()
-
-        if resultado:
-
-            hablar(
-                "He eliminado todos "
-                "tus recordatorios."
-            )
-
-        else:
-
-            hablar(
-                "No pude eliminar "
-                "los recordatorios."
-            )
-
-
-    # ==================================================
     # FECHA ACTUAL
     # ==================================================
 
-    elif (
-        "qué fecha es" in comando
-        or "que fecha es" in comando
-        or "dime la fecha" in comando
-        or "fecha actual" in comando
-        or "qué día es hoy" in comando
-        or "que dia es hoy" in comando
-    ):
-
-        ahora = datetime.now()
-
-        dias = [
-            "lunes",
-            "martes",
-            "miércoles",
-            "jueves",
-            "viernes",
-            "sábado",
-            "domingo"
-        ]
-
-        meses = [
-            "enero",
-            "febrero",
-            "marzo",
-            "abril",
-            "mayo",
-            "junio",
-            "julio",
-            "agosto",
-            "septiembre",
-            "octubre",
-            "noviembre",
-            "diciembre"
-        ]
-
-        nombre_dia = dias[
-            ahora.weekday()
-        ]
-
-        nombre_mes = meses[
-            ahora.month - 1
-        ]
-
-        hablar(
-            f"Hoy es {nombre_dia} "
-            f"{ahora.day} de "
-            f"{nombre_mes} de "
-            f"{ahora.year}."
-        )
+    elif es_consulta_fecha(comando_normalizado):
+        ejecutar_accion("responder_fecha_actual", responder_fecha_actual)
 
 
     # ==================================================
@@ -1946,7 +1578,7 @@ def procesar_comando(comando):
         or "abrir youtube" in comando
     ):
 
-        abrir_sitio("youtube")
+        ejecutar_accion("abrir_sitio", abrir_sitio, "youtube")
 
 
     elif (
@@ -1954,7 +1586,7 @@ def procesar_comando(comando):
         or "abrir gmail" in comando
     ):
 
-        abrir_sitio("gmail")
+        ejecutar_accion("abrir_sitio", abrir_sitio, "gmail")
 
 
     elif (
@@ -1962,7 +1594,7 @@ def procesar_comando(comando):
         or "abrir wikipedia" in comando
     ):
 
-        abrir_sitio("wikipedia")
+        ejecutar_accion("abrir_sitio", abrir_sitio, "wikipedia")
 
 
     elif (
@@ -1970,7 +1602,7 @@ def procesar_comando(comando):
         or "abrir google" in comando
     ):
 
-        abrir_sitio("google")
+        ejecutar_accion("abrir_sitio", abrir_sitio, "google")
 
 
     elif (
@@ -1978,7 +1610,7 @@ def procesar_comando(comando):
         or "abrir github" in comando
     ):
 
-        abrir_sitio("github")
+        ejecutar_accion("abrir_sitio", abrir_sitio, "github")
 
 
 # ==================================================
@@ -2019,7 +1651,7 @@ def procesar_comando(comando):
 
                 break
 
-        buscar_internet(
+        ejecutar_accion("buscar_internet", buscar_internet,
             busqueda
         )
 
@@ -2030,12 +1662,14 @@ def procesar_comando(comando):
     # ==================================================
 
     elif (
-        "adiós" in comando
-        or "adios" in comando
-        or "hasta luego" in comando
-        or "cerrar eva" in comando
-        or "apágate" in comando
-        or "apagate" in comando
+        re.fullmatch(r"(?:por favor )?(?:adios|hasta luego|apagate|(?:cierra|cerrar) eva)(?: por favor)?",
+                     comando_normalizado)
+        # Preparar_comando retira EVA también como vocativo final. En esta
+        # petición es el destino: exigir la orden original completa con EVA,
+        # sin convertir «cierra»/«cerrar» a solas en una petición de salida.
+        or (comando_normalizado in ("cierra", "cerrar")
+            and re.fullmatch(r"(?:eva[\s¿?¡!.,;:]+)?(?:cierra|cerrar)\s+eva",
+                             pregunta_original.strip(" \t\r\n¿?¡!.,;:"), re.IGNORECASE))
     ):
 
         hablar(
@@ -2050,6 +1684,11 @@ def procesar_comando(comando):
     # ==================================================
 
     else:
+        if atender_consulta_local(pregunta_original):
+            return True
+        if proponer_recordatorio_local(pregunta_original, turno):
+            return True
+        marcar_ruta('gemini')
         diagnosticar("intencion", "consulta_general")
 
         hablar(
@@ -2063,27 +1702,41 @@ def procesar_comando(comando):
 def procesar_desde_interfaz(
     comando
 ):
-
-    procesar_comando(
+    # El diagnóstico nunca decide, responde ni ejecuta el comando tradicional.
+    try:
+        observador_inteligencia.observar(comando, origen="texto")
+    except Exception:
+        pass
+    resultado = procesar_comando(
         comando
     )
+    if resultado is False:
+        interfaz.solicitar_cierre()
 
 
 def escuchar_desde_interfaz():
     def ejecutar(comando):
+        try:
+            observador_inteligencia.observar(comando, origen="voz")
+        except Exception:
+            pass
         with medir_procesamiento(procesar_comando):
-            procesar_comando(comando)
+            resultado = procesar_comando(comando)
+        if resultado is False:
+            interfaz.solicitar_cierre()
     escuchar(al_reconocer=ejecutar)
 
 def avisar_recordatorio(texto):
-
-    # EVA habla
+    notificar = getattr(interfaz, "avisar_recordatorio", None)
+    if notificar:
+        return notificar(texto)
     hablar(texto)
+    return interfaz.mostrar_recordatorio(texto)
 
-    # La voz se conserva; la confirmación procede del aviso visual de Tkinter.
-    return interfaz.mostrar_recordatorio(
-        texto
-    )
+
+def avisar_alarma(texto):
+    notificar = getattr(interfaz, "avisar_alarma", hablar)
+    notificar(texto)
 
 
 # ==================================================
@@ -2096,21 +1749,24 @@ eva_activa = True
 # INICIAR RECORDATORIOS
 # ==================================================
 
-iniciar_recordatorios(
-    avisar_recordatorio
-)
+if not _solo_estados:
+    iniciar_alarmas(avisar_alarma)
+    iniciar_recordatorios(
+        avisar_recordatorio
+    )
 
 # ==================================================
 # CONECTAR INTERFAZ
 # ==================================================
 
-interfaz.configurar_escucha(
-    escuchar_desde_interfaz
-)
+if not _solo_estados:
+    interfaz.configurar_escucha(
+        escuchar_desde_interfaz
+    )
 
-interfaz.configurar_comando(
-    procesar_desde_interfaz
-)
+    interfaz.configurar_comando(
+        procesar_desde_interfaz
+    )
 
 # ==================================================
 # MENSAJE INICIAL
@@ -2128,10 +1784,11 @@ def saludar_al_iniciar():
         hablar("Hola. Soy EVA y estoy lista para ayudarte.")
 
 
-interfaz.ventana.after(
-    0,
-    lambda: threading.Thread(target=saludar_al_iniciar, daemon=True).start()
-)
+if not _solo_estados:
+    interfaz.ventana.after(
+        0,
+        lambda: threading.Thread(target=saludar_al_iniciar, daemon=True).start()
+    )
 
 # ==================================================
 # INICIAR EVA
@@ -2140,4 +1797,4 @@ interfaz.ventana.after(
 try:
     interfaz.iniciar()
 finally:
-    whisper.cerrar()
+    cerrar_servicios()

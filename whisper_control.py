@@ -23,6 +23,8 @@ from metricas_voz import mediciones_activas, mostrar_mediciones, imprimir_seguro
 USAR_GOOGLE_FALLBACK = os.environ.get("EVA_GOOGLE_FALLBACK", "1") != "0"
 # Único modelo local. EVA_WHISPER_MODELO ya no selecciona otro modelo.
 MODELO_WHISPER = "small"
+MODELO_INCLUIDO = (Path(sys._MEIPASS) / "whisper-small"
+                   if getattr(sys, "frozen", False) else None)
 
 
 def configurar_captura(reconocedor):
@@ -59,6 +61,11 @@ class FlujoCancelable:
 def _cargar_modelo():
     # Importación diferida: EVA funciona también sin esta dependencia.
     from faster_whisper import WhisperModel
+
+    if MODELO_INCLUIDO is not None:
+        return WhisperModel(str(MODELO_INCLUIDO), device="cpu", compute_type="int8",
+                            num_workers=1, local_files_only=True)
+
     from faster_whisper.utils import download_model
     from huggingface_hub.errors import LocalEntryNotFoundError
 
@@ -188,14 +195,19 @@ class ControlWhisper:
     def _supervisar(self):
         self._actividad(True)
         imprimir_seguro(f"[Whisper] Modelo: {self.modelo} (multilingue, cpu, int8)")
-        self._informar(f"Cargando Whisper local ({self.modelo}). La primera vez descarga el modelo.")
+        aviso = f"Cargando Whisper local ({self.modelo})."
+        if MODELO_INCLUIDO is None:
+            aviso += " La primera vez descarga el modelo."
+        self._informar(aviso)
         cargando = True
         try:
             with self._bloqueo:
                 if self.cerrado:
                     return
+                argumentos = (["--whisper-worker"] if getattr(sys, "frozen", False)
+                              else ["-u", str(Path(__file__).resolve()), "--trabajador"])
                 self._proceso = subprocess.Popen(
-                    [sys.executable, "-u", str(Path(__file__).resolve()), "--trabajador"],
+                    [sys.executable, *argumentos],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

@@ -1,0 +1,9 @@
+-r requirements.txt
+-r requirements-inteligencia.txt
+-r requirements-whisper.txt
+-r EVA_Hologram_Face_V1/requirements-lipsync.txt
+# El artefacto oficial de intenciones exige esta versión para cargar.
+scikit-learn==1.9.1
+PySide6==6.12.1
+PyInstaller==6.22.3
+psutil==7.2.2
